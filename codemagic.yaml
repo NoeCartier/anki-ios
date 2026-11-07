@@ -1,0 +1,142 @@
+# Codemagic CI/CD for anki-ios. Docs: https://docs.codemagic.io/yaml-basic-configuration/yaml-getting-started/
+#
+# Workflows:
+#   ios-ci       - every push/PR: Rust bridge tests, AnkiKit Swift tests (macOS),
+#                  unsigned simulator build of the app + app unit tests.
+#   ios-release  - on tags (v*): signed .ipa. Needs the setup marked "SETUP" below.
+
+definitions:
+  instance: &instance
+    instance_type: mac_mini_m2
+  environment: &environment
+    xcode: latest
+    vars:
+      # rustup is installed by the scripts below; the Rust version comes from
+      # rust-toolchain.toml.
+      CARGO_TERM_COLOR: always
+  cache: &cache
+    cache_paths:
+      - $HOME/.cargo/registry
+      - $HOME/.cargo/git
+      - $HOME/.rustup/toolchains
+      # Uncomment to reuse Rust build artifacts between builds (several GB;
+      # faster rebuilds but slower cache upload/download):
+      # - $CM_BUILD_DIR/target
+  scripts:
+    - &submodules
+      name: Fetch Anki submodule
+      script: |
+        git submodule update --init anki
+        git -C anki submodule update --init --depth 1 ftl/core-repo ftl/qt-repo
+    - &install_tools
+      name: Install Rust, protoc, swift-protobuf, XcodeGen
+      script: |
+        set -e
+        if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+        fi
+        # Make cargo/rustup visible to later scripts.
+        echo "PATH=$HOME/.cargo/bin:$PATH" >> $CM_ENV
+        export PATH="$HOME/.cargo/bin:$PATH"
+        # Installs the toolchain pinned in rust-toolchain.toml.
+        rustup show active-toolchain || rustup toolchain install
+        brew install protobuf swift-protobuf xcodegen
+        echo "PROTOC=$(brew --prefix)/bin/protoc" >> $CM_ENV
+        rustc --version; protoc --version; protoc-gen-swift --version; xcodegen --version
+
+workflows:
+  ios-ci:
+    name: iOS CI
+    <<: *instance
+    max_build_duration: 120
+    environment: *environment
+    cache: *cache
+    triggering:
+      events:
+        - push
+        - pull_request
+      branch_patterns:
+        - pattern: "*"
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts:
+      - *submodules
+      - *install_tools
+      - name: Rust bridge + codegen tests
+        script: |
+          cargo test -p anki_ios_bridge -p swift-codegen
+      - name: Build Rust xcframework, generate Swift sources and Xcode project
+        script: |
+          # Debug Rust build keeps CI fast; release builds use the default.
+          scripts/build-ios.sh --debug
+      - name: AnkiKit Swift tests (macOS, against the real backend)
+        script: |
+          cd AnkiKit
+          swift test --parallel
+      - name: Build app for simulator and run app unit tests
+        script: |
+          xcode-project run-tests \
+            --project App/AnkiIOS.xcodeproj \
+            --scheme AnkiIOS \
+            --test-xcargs "CODE_SIGNING_ALLOWED=NO" \
+            --output-dir build/ios/test
+        test_report: build/ios/test/*.xml
+    artifacts:
+      - build/ios/test/*.xml
+      - $HOME/Library/Developer/Xcode/DerivedData/**/Build/**/*.app
+
+  ios-release:
+    name: iOS Release (signed .ipa)
+    <<: *instance
+    max_build_duration: 120
+    # SETUP 1: create an App Store Connect API key integration in Codemagic
+    # (Team settings > Integrations > Developer Portal) and put its name here.
+    integrations:
+      app_store_connect: CHANGE_ME_ASC_KEY_NAME
+    environment:
+      <<: *environment
+      ios_signing:
+        distribution_type: app_store
+        # SETUP 2: must match PRODUCT_BUNDLE_IDENTIFIER in App/project.yml.
+        # Rename the app and bundle id before distributing (see README).
+        bundle_identifier: com.example.ankiios
+    cache: *cache
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: "v*"
+          include: true
+    scripts:
+      - *submodules
+      - *install_tools
+      - name: Rust bridge tests
+        script: |
+          cargo test -p anki_ios_bridge
+      - name: Build Rust xcframework (release), Swift sources, Xcode project
+        script: |
+          scripts/build-ios.sh
+      - name: Apply signing profiles
+        script: |
+          xcode-project use-profiles --project App/AnkiIOS.xcodeproj
+      - name: Build .ipa
+        script: |
+          # Build number from Codemagic, version from the tag (v1.2.3 -> 1.2.3).
+          VERSION="${CM_TAG#v}"
+          xcode-project build-ipa \
+            --project App/AnkiIOS.xcodeproj \
+            --scheme AnkiIOS \
+            --archive-xcargs "CURRENT_PROJECT_VERSION=$BUILD_NUMBER MARKETING_VERSION=${VERSION:-0.1.0}"
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+      - $HOME/Library/Developer/Xcode/DerivedData/**/Build/**/*.dSYM
+    # Uploading to App Store Connect / TestFlight is deliberately disabled:
+    # Anki's core is AGPL, which conflicts with App Store terms, and the app
+    # must be renamed first (see README). Uncomment once that is sorted out.
+    # publishing:
+    #   app_store_connect:
+    #     auth: integration
+    #     submit_to_testflight: true
