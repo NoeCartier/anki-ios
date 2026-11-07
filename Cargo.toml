@@ -1,0 +1,18 @@
+[workspace.package]
+version = "0.0.0"
+authors = ["Ankitects Pty Ltd and contributors", "AnkiDroid contributors", "anki-ios contributors"]
+license = "AGPL-3.0-or-later"
+edition = "2021"
+
+[workspace]
+members = ["rslib-bridge", "tools/swift-codegen"]
+exclude = ["anki"]
+resolver = "2"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

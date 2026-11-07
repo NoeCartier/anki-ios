@@ -1,0 +1,5 @@
+[env]
+# anki_proto writes the compiled protobuf descriptor set here. The Swift code
+# generator reads the very same file, so service/method indices always match
+# the dispatch table compiled into rslib.
+DESCRIPTORS_BIN = { value = "out/anki_descriptors.bin", relative = true }

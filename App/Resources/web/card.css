@@ -1,0 +1,29 @@
+/* License: GNU AGPL, version 3 or later. Base reviewer styles; the note type's
+   own CSS (`.card { ... }`) is injected after this file and overrides it. */
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  padding: 16px 16px 32px;
+  overflow-wrap: break-word;
+  font-family: -apple-system, system-ui, sans-serif;
+}
+body.nightMode { background-color: #1c1c1e; color: #e5e5e7; }
+body.nightMode a { color: #64a8ff; }
+img { max-width: 100%; height: auto; }
+video { max-width: 100%; }
+hr#answer { border: none; border-top: 1px solid rgba(128,128,128,.5); margin: 1em 0; }
+.cloze { font-weight: bold; color: #1b6ff5; }
+body.nightMode .cloze { color: #6ea8ff; }
+.replay-button { display: inline-block; vertical-align: middle; margin: 0 4px; }
+.replay-button svg { width: 40px; height: 40px; }
+.replay-button circle { fill: rgba(128,128,128,.25); }
+.replay-button path { fill: currentColor; }
+#typeans { width: 90%; font-size: 20px; padding: 6px; border-radius: 6px;
+  border: 1px solid rgba(128,128,128,.6); background: transparent; color: inherit; }
+div#typeans { width: auto; border: none; font-family: ui-monospace, Menlo, monospace; }
+.typeGood { background: #afa; color: black; }
+.typeBad { background: #faa; color: black; }
+.typeMissed { background: #ccc; color: black; }
+body.nightMode .typeGood { background: #3c6e3c; color: white; }
+body.nightMode .typeBad { background: #8a3c3c; color: white; }
+body.nightMode .typeMissed { background: #555; color: white; }

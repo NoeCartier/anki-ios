@@ -1,0 +1,12 @@
+[package]
+name = "swift-codegen"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "Generates the typed Swift backend API from Anki's protobuf services."
+
+[dependencies]
+anki_proto_gen = { path = "../../anki/rslib/proto_gen" }
+anyhow = "1.0.98"
+prost-reflect = "0.14.7"

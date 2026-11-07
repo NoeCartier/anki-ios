@@ -1,0 +1,5 @@
+module AnkiBridgeC {
+    header "AnkiBridge.h"
+    link "anki_ios_bridge"
+    export *
+}

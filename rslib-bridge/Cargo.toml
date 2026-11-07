@@ -1,0 +1,21 @@
+[package]
+name = "anki_ios_bridge"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "C ABI over Anki's Rust backend, consumed by the iOS app (Swift)."
+
+[lib]
+# staticlib for the iOS XCFramework; rlib so integration tests can link it.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+anki = { path = "../anki/rslib", features = ["rustls"] }
+anki_proto = { path = "../anki/rslib/proto" }
+prost = "0.13"
+
+[dev-dependencies]
+anki_proto_gen = { path = "../anki/rslib/proto_gen" }
+prost-reflect = "0.14.7"
+tempfile = "3"

@@ -1,0 +1,11 @@
+/target/
+/out/
+.DS_Store
+xcuserdata/
+# Built by scripts/build-ios.sh / scripts/gen-swift.sh
+/AnkiKit/Frameworks/
+/AnkiKit/Sources/AnkiKit/Proto/
+/AnkiKit/.build/
+/AnkiKit/.swiftpm/
+/App/AnkiIOS.xcodeproj/
+/App/Resources/web/mathjax/
