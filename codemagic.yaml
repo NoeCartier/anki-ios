@@ -66,7 +66,7 @@ workflows:
       - *install_tools
       - name: Rust bridge + codegen tests
         script: |
-          cargo test -p anki_ios_bridge -p swift-codegen
+          scripts/test-linux.sh
       - name: Build Rust xcframework, generate Swift sources and Xcode project
         script: |
           # Debug Rust build keeps CI fast; release builds use the default.

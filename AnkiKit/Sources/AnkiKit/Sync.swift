@@ -1,24 +1,27 @@
 // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
-//
-// AnkiWeb (or self-hosted sync server) synchronisation, following the flow in
-// AnkiDroid's Sync.kt / SyncWorker.kt and desktop's aqt/sync.py.
 
 import Foundation
+import SwiftProtobuf
 
-public enum SyncOutcome: Equatable, Sendable {
-    case noChanges
-    case synced
-    /// Both sides changed in incompatible ways; the user must choose a
-    /// direction and call `fullSync(upload:)`.
-    case fullSyncRequired(serverMessage: String)
-    case fullSyncCompleted(uploaded: Bool)
+public struct FullSyncChoice: Equatable, Sendable {
+    public let message: String
+    public let canUpload: Bool
+    public let canDownload: Bool
+}
+
+public struct SyncProgress: Equatable, Sendable {
+    public enum Phase: UInt8, Sendable {
+        case connecting, collection, collectionFinalizing, media, mediaFinalizing
+    }
+
+    public let phase: Phase
+    public let detail: String
+    public let fraction: Double?
 }
 
 public struct SyncCredentials: Codable, Equatable, Sendable {
     public var username: String
     public var hkey: String
-    /// Endpoint returned by the server (AnkiWeb shards users) or a custom
-    /// self-hosted server URL.
     public var endpoint: String?
 
     public init(username: String, hkey: String, endpoint: String?) {
@@ -36,14 +39,17 @@ public struct SyncCredentials: Codable, Equatable, Sendable {
     }
 }
 
-public final class SyncService: @unchecked Sendable {
+public struct SyncService: Sendable {
+    private enum BridgeMethod: UInt32 {
+        case prepareCollection, waitForMedia, progress, clearProgress
+    }
+
     private let backend: AnkiBackend
 
     public init(backend: AnkiBackend) {
         self.backend = backend
     }
 
-    /// - Parameter endpoint: custom sync server URL, or nil for AnkiWeb.
     public func login(username: String, password: String, endpoint: String?) throws -> SyncCredentials {
         let auth = try backend.syncLogin(username: username, password: password, endpoint: endpoint)
         return SyncCredentials(
@@ -53,82 +59,84 @@ public final class SyncService: @unchecked Sendable {
         )
     }
 
-    /// Normal (incremental) sync. Media is synced in the background by the
-    /// backend when `syncMedia` is true; poll `mediaSyncStatus()` for progress.
-    /// `credentials` is updated in place if the server redirects us.
-    public func sync(_ credentials: inout SyncCredentials, syncMedia: Bool) throws -> SyncOutcome {
-        let response = try backend.syncCollection(auth: credentials.auth, syncMedia: syncMedia)
+    /// Collection-only sync. A one-way replacement always requires confirmation.
+    public func syncCollection(_ credentials: inout SyncCredentials) throws -> FullSyncChoice? {
+        let response = try backend.syncCollection(auth: credentials.auth, syncMedia: false)
         if response.hasNewEndpoint, !response.newEndpoint.isEmpty {
             credentials.endpoint = response.newEndpoint
         }
-        lastServerMediaUsn = response.serverMediaUsn
+
         switch response.required {
-        case .noChanges:
-            return .noChanges
-        case .normalSync:
-            return .synced
-        case .fullSync:
-            return .fullSyncRequired(serverMessage: response.serverMessage)
-        case .fullDownload:
-            try fullSync(credentials, upload: false, syncMedia: syncMedia)
-            return .fullSyncCompleted(uploaded: false)
-        case .fullUpload:
-            try fullSync(credentials, upload: true, syncMedia: syncMedia)
-            return .fullSyncCompleted(uploaded: true)
+        case .noChanges, .normalSync:
+            return nil
+        case .fullSync, .fullDownload, .fullUpload:
+            return FullSyncChoice(
+                message: response.serverMessage,
+                canUpload: response.required != .fullDownload,
+                canDownload: response.required != .fullUpload
+            )
         case .UNRECOGNIZED:
-            return .synced
+            throw BackendError(kind: .invalidInput, message: "The server returned an unknown sync decision.")
         }
     }
 
-    private var lastServerMediaUsn: Int32?
-
-    /// One-way sync replacing the remote (upload) or local (download)
-    /// collection. rslib closes and reopens the collection itself.
-    public func fullSync(_ credentials: SyncCredentials, upload: Bool, syncMedia: Bool) throws {
-        try backend.fullUploadOrDownload(
-            auth: credentials.auth,
-            upload: upload,
-            serverUsn: syncMedia ? lastServerMediaUsn : nil
-        )
-        if syncMedia {
-            try backend.syncMedia(credentials.auth)
-        }
+    public func fullSync(_ credentials: SyncCredentials, upload: Bool) throws {
+        try backend.fullUploadOrDownload(auth: credentials.auth, upload: upload, serverUsn: nil)
     }
 
-    public func syncMediaOnly(_ credentials: SyncCredentials) throws {
+    public func startMediaSync(_ credentials: SyncCredentials) throws {
+        _ = try iosMethod(.clearProgress) // Clear the previous phase before starting the worker.
         try backend.syncMedia(credentials.auth)
     }
 
-    /// Whether the collection has local changes / needs a full sync.
-    public func status(_ credentials: SyncCredentials) throws -> Anki_Sync_SyncStatusResponse.Required {
-        try backend.syncStatus(credentials.auth).required
+    public func waitForMediaSync() throws {
+        _ = try iosMethod(.waitForMedia)
     }
 
-    public func mediaSyncStatus() throws -> (active: Bool, progress: String) {
-        let s = try backend.mediaSyncStatus()
-        let p = s.progress
-        return (s.active, [p.checked, p.added, p.removed].filter { !$0.isEmpty }.joined(separator: "\n"))
+    public func prepareCollectionSync() throws {
+        _ = try iosMethod(.prepareCollection)
     }
 
-    /// Human-readable progress for the current collection sync, if any.
-    public func progressText() -> String? {
-        guard let progress = try? backend.latestProgress() else { return nil }
+    public func abortCollectionSync() throws {
+        try backend.abortSync()
+    }
+
+    public func abortMediaSync() throws {
+        try backend.abortMediaSync()
+    }
+
+    public func progress() throws -> SyncProgress {
+        let snapshot = try iosMethod(.progress)
+        guard let phaseByte = snapshot.first, let phase = SyncProgress.Phase(rawValue: phaseByte) else {
+            throw BackendError(kind: .invalidInput, message: "The backend returned an unknown sync phase.")
+        }
+        let progress = try Anki_Collection_Progress(serializedBytes: Data(snapshot.dropFirst()))
+        let lines: [String]
+        var fraction: Double?
+
         switch progress.value {
         case let .normalSync(p)?:
-            return [p.stage, p.added, p.removed].filter { !$0.isEmpty }.joined(separator: "\n")
+            lines = [p.added, p.removed]
         case let .fullSync(p)?:
-            guard p.total > 0 else { return nil }
-            let pct = Int(Double(p.transferred) / Double(p.total) * 100)
-            return "\(pct)%"
+            let transferred = ByteCountFormatter.string(fromByteCount: Int64(p.transferred), countStyle: .file)
+            if p.total > 0, p.transferred <= p.total {
+                fraction = Double(p.transferred) / Double(p.total)
+                let total = ByteCountFormatter.string(fromByteCount: Int64(p.total), countStyle: .file)
+                lines = ["\(transferred) of \(total)"]
+            } else {
+                lines = p.transferred > 0 ? ["\(transferred) transferred"] : []
+            }
         case let .mediaSync(p)?:
-            return [p.checked, p.added, p.removed].filter { !$0.isEmpty }.joined(separator: "\n")
+            lines = [p.checked, p.added, p.removed]
         default:
-            return nil
+            lines = []
         }
+
+        return SyncProgress(phase: phase, detail: lines.filter { !$0.isEmpty }.joined(separator: "\n"),
+                            fraction: fraction)
     }
 
-    /// Ask an in-flight sync to stop. It will fail with an Interrupted error.
-    public func abort() {
-        try? backend.abortSync()
+    private func iosMethod(_ method: BridgeMethod) throws -> Data {
+        try backend.runMethodRaw(service: UInt32.max, method: method.rawValue, input: Data())
     }
 }

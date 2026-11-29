@@ -26,6 +26,9 @@ pub const ANKI_OK: i32 = 0;
 /// Call failed; the output buffer holds an encoded `anki.backend.BackendError`.
 pub const ANKI_ERR: i32 = 1;
 
+// Reserved service for iOS coordination calls outside the generated RPC table.
+const IOS_SYNC_SERVICE: u32 = u32::MAX;
+
 /// Opaque handle owned by Swift. Created by `anki_open_backend` and released
 /// with `anki_close_backend`.
 pub struct AnkiBackend(Backend);
@@ -107,7 +110,11 @@ pub unsafe extern "C" fn anki_run_method(
     let backend = &(*backend).0;
     let input = bytes_from_raw(input, input_len);
     let result = catch_unwind(AssertUnwindSafe(|| {
-        backend.run_service_method(service, method, input)
+        if service == IOS_SYNC_SERVICE {
+            run_ios_sync_method(backend, method)
+        } else {
+            backend.run_service_method(service, method, input)
+        }
     }));
     let (code, bytes) = match result {
         Ok(Ok(bytes)) => (ANKI_OK, bytes),
@@ -162,5 +169,35 @@ fn panic_to_backend_error(panic: Box<dyn Any + Send>) -> BackendError {
         kind: backend_error::Kind::AnkidroidPanicError as i32,
         message,
         ..Default::default()
+    }
+}
+
+fn run_ios_sync_method(backend: &Backend, method: u32) -> Result<Vec<u8>, Vec<u8>> {
+    match method {
+        0 => {
+            backend.ios_prepare_sync();
+            Ok(vec![])
+        }
+        1 => backend
+            .ios_wait_for_media_sync()
+            .map(|()| vec![])
+            .map_err(|err| err.into_protobuf(backend.i18n()).encode_to_vec()),
+        2 => {
+            let (phase, progress) = backend.ios_sync_progress();
+            let mut response = Vec::with_capacity(1 + progress.encoded_len());
+            response.push(phase);
+            progress.encode(&mut response).expect("encoding into a Vec");
+            Ok(response)
+        }
+        3 => {
+            backend.ios_clear_sync_progress();
+            Ok(vec![])
+        }
+        _ => Err(BackendError {
+            kind: backend_error::Kind::InvalidInput as i32,
+            message: "unknown iOS sync method".into(),
+            ..Default::default()
+        }
+        .encode_to_vec()),
     }
 }

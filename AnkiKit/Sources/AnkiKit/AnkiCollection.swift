@@ -29,6 +29,7 @@ public final class AnkiCollection: @unchecked Sendable {
     public let backend: AnkiBackend
     public let paths: CollectionPaths
     private let lock = NSLock()
+    private let workQueue = DispatchQueue(label: "anki.collection", qos: .userInitiated)
     private var _isOpen = false
 
     public var isOpen: Bool {
@@ -62,22 +63,28 @@ public final class AnkiCollection: @unchecked Sendable {
     /// Run blocking backend work on a background thread.
     public func run<T: Sendable>(_ body: @escaping @Sendable (AnkiBackend) throws -> T) async throws -> T {
         let backend = backend
-        return try await Task.detached(priority: .userInitiated) {
-            try body(backend)
-        }.value
+        return try await withCheckedThrowingContinuation { continuation in
+            workQueue.async {
+                continuation.resume(with: Result { try body(backend) })
+            }
+        }
     }
 
     /// Replace the whole collection with a .colpkg backup (as AnkiDroid's
     /// "import collection" does). The collection is closed and reopened.
     public func importCollectionPackage(_ file: URL) throws {
         try close()
-        try FileManager.default.createDirectory(at: paths.backups, withIntermediateDirectories: true)
-        try backend.importCollectionPackage(
-            colPath: paths.collection.path,
-            backupPath: file.path,
-            mediaFolder: paths.mediaFolder.path,
-            mediaDb: paths.mediaDB.path
-        )
+        do {
+            try backend.importCollectionPackage(
+                colPath: paths.collection.path,
+                backupPath: file.path,
+                mediaFolder: paths.mediaFolder.path,
+                mediaDb: paths.mediaDB.path
+            )
+        } catch {
+            try open()
+            throw error
+        }
         try open()
     }
 
@@ -110,8 +117,8 @@ public final class AnkiCollection: @unchecked Sendable {
 
     /// Writes a periodic backup if one is due, as desktop does on close.
     @discardableResult
-    public func backupIfDue() throws -> Bool {
+    public func backupIfDue(force: Bool = false) throws -> Bool {
         try FileManager.default.createDirectory(at: paths.backups, withIntermediateDirectories: true)
-        return try backend.createBackup(backupFolder: paths.backups.path, force: false, waitForCompletion: true)
+        return try backend.createBackup(backupFolder: paths.backups.path, force: force, waitForCompletion: true)
     }
 }

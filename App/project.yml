@@ -19,24 +19,28 @@ targets:
     type: application
     platform: iOS
     sources:
-      - path: Sources
+      - path: Sources  # Recursively includes Support/SyncCredentialStore.swift.
+      - path: Resources/Assets.xcassets
+        buildPhase: resources
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Resources/web
         type: folder          # copied as a folder reference -> Bundle/web/...
     dependencies:
       - package: AnkiKit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.ankiios
+        PRODUCT_BUNDLE_IDENTIFIER: com.anki.unofficial.ios
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Resources/Info.plist
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # The Rust static library is large; dead-strip what the app doesn't use.
         DEAD_CODE_STRIPPING: YES
   AnkiIOSTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [Tests]
+    sources: [Tests]  # Includes SyncCredentialStoreTests.swift in the test target.
     dependencies:
       - target: AnkiIOS
 schemes:

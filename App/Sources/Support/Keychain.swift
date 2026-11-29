@@ -9,39 +9,60 @@ enum Keychain {
     private static let service = "ankiios.sync"
     private static let account = "credentials"
 
-    static func save(_ creds: SyncCredentials) {
-        guard let data = try? JSONEncoder().encode(creds) else { return }
-        clear()
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecValueData as String: data,
-        ]
-        SecItemAdd(query as CFDictionary, nil)
+    static func credentialStore(for paths: CollectionPaths) -> SyncCredentialStore<SyncCredentials> {
+        let markerURL = paths.folder.deletingLastPathComponent()
+            .appendingPathComponent("AnkiWeb", isDirectory: true)
+            .appendingPathComponent("installation")
+        return SyncCredentialStore(
+            markerURL: markerURL,
+            legacyCollectionURL: paths.collection,
+            read: { try loadCredentials() },
+            write: { try save($0) },
+            delete: { try clear() }
+        )
     }
 
-    static func loadCredentials() -> SyncCredentials? {
-        let query: [String: Any] = [
+    private static func itemQuery(synchronizable: Any = false) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecAttrSynchronizable as String: synchronizable,
         ]
+    }
+
+    private static func save(_ creds: SyncCredentials) throws {
+        let data = try JSONEncoder().encode(creds)
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        let updated = SecItemUpdate(itemQuery() as CFDictionary, attributes as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else { throw StorageError() }
+
+        var item = itemQuery()
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        item[kSecValueData as String] = data
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw StorageError() }
+    }
+
+    private static func loadCredentials() throws -> SyncCredentials? {
+        var query = itemQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return try? JSONDecoder().decode(SyncCredentials.self, from: data)
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = item as? Data else { throw StorageError() }
+        return try JSONDecoder().decode(SyncCredentials.self, from: data)
     }
 
-    static func clear() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(query as CFDictionary)
+    private static func clear() throws {
+        // Also remove any synchronizable variant of this exact service/account.
+        let query = itemQuery(synchronizable: kSecAttrSynchronizableAny)
+        let deleted = SecItemDelete(query as CFDictionary)
+        guard deleted == errSecSuccess || deleted == errSecItemNotFound else { throw StorageError() }
+    }
+
+    private struct StorageError: LocalizedError {
+        var errorDescription: String? { "The sync account could not be updated in the Keychain." }
     }
 }

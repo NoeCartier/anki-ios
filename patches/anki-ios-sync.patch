@@ -1,0 +1,440 @@
+diff --git a/rslib/src/backend/mod.rs b/rslib/src/backend/mod.rs
+index b7f75c7d61..3df310a915 100644
+--- a/rslib/src/backend/mod.rs
++++ b/rslib/src/backend/mod.rs
+@@ -54,6 +54,7 @@ pub struct BackendInner {
+     pub(crate) tr: I18n,
+     server: bool,
+     sync_abort: Mutex<Option<AbortHandle>>,
++    ios_sync_registration: Mutex<Option<futures::future::AbortRegistration>>,
+     progress_state: Arc<Mutex<ProgressState>>,
+     runtime: OnceLock<Runtime>,
+     state: Mutex<BackendState>,
+@@ -86,6 +87,7 @@ impl Backend {
+             tr,
+             server,
+             sync_abort: Mutex::new(None),
++            ios_sync_registration: Mutex::new(None),
+             progress_state: Arc::new(Mutex::new(ProgressState {
+                 want_abort: false,
+                 last_progress: None,
+diff --git a/rslib/src/backend/sync.rs b/rslib/src/backend/sync.rs
+index 8e30defee1..6982fc1aad 100644
+--- a/rslib/src/backend/sync.rs
++++ b/rslib/src/backend/sync.rs
+@@ -11,11 +11,12 @@ use reqwest::Url;
+ 
+ use super::Backend;
+ use crate::prelude::*;
++use crate::progress::progress_to_proto;
+ use crate::services::BackendCollectionService;
+ use crate::sync::collection::normal::ClientSyncState;
++use crate::sync::collection::normal::NormalSyncer;
+ use crate::sync::collection::normal::SyncActionRequired;
+ use crate::sync::collection::normal::SyncOutput;
+-use crate::sync::collection::progress::sync_abort;
+ use crate::sync::collection::status::online_sync_status_check;
+ use crate::sync::http_client::HttpSyncClient;
+ use crate::sync::login::sync_login;
+@@ -118,6 +119,7 @@ impl crate::services::BackendSyncService for Backend {
+         let guard = self.state.lock().unwrap();
+         if let Some(handle) = &guard.sync.media_sync_abort {
+             handle.abort();
++            self.progress_state.lock().unwrap().want_abort = true;
+         }
+         Ok(())
+     }
+@@ -167,6 +169,48 @@ impl crate::services::BackendSyncService for Backend {
+ }
+ 
+ impl Backend {
++    /// Arm cancellation before the iOS worker enters a blocking collection RPC.
++    pub fn ios_prepare_sync(&self) {
++        let (handle, registration) = AbortHandle::new_pair();
++        self.progress_state.lock().unwrap().reset();
++        *self.sync_abort.lock().unwrap() = Some(handle);
++        *self.ios_sync_registration.lock().unwrap() = Some(registration);
++    }
++
++    /// Wait for the media worker to actually exit, preserving its terminal error.
++    /// Progress and abort RPCs use separate locks and remain available.
++    pub fn ios_wait_for_media_sync(&self) -> Result<()> {
++        let mut task = self.media_sync_task.lock().unwrap();
++        let handle = task.take().or_invalid("media sync was not started")?;
++        match handle.join() {
++            Ok(result) => result,
++            Err(_) => invalid_input!("media sync worker panicked"),
++        }
++    }
++
++    pub fn ios_sync_progress(&self) -> (u8, anki_proto::collection::Progress) {
++        use crate::progress::Progress;
++        use crate::sync::collection::progress::SyncStage;
++        let progress = self.progress_state.lock().unwrap().last_progress;
++        let phase = match progress {
++            Some(Progress::NormalSync(p)) => match p.stage {
++                SyncStage::Connecting => 0,
++                SyncStage::Syncing => 1,
++                SyncStage::Finalizing => 2,
++            },
++            Some(Progress::FullSync(p)) if p.finalizing => 2,
++            Some(Progress::FullSync(_)) => 1,
++            Some(Progress::MediaSync(p)) if p.finalizing => 4,
++            Some(Progress::MediaSync(_)) => 3,
++            _ => 0,
++        };
++        (phase, progress_to_proto(progress, &self.tr))
++    }
++
++    pub fn ios_clear_sync_progress(&self) {
++        self.progress_state.lock().unwrap().reset();
++    }
++
+     /// Return a handle for regular (non-media) syncing.
+     #[allow(clippy::type_complexity)]
+     fn sync_abort_handle(
+@@ -175,9 +219,12 @@ impl Backend {
+         scopeguard::ScopeGuard<Backend, impl FnOnce(Backend)>,
+         AbortRegistration,
+     )> {
+-        let (abort_handle, abort_reg) = AbortHandle::new_pair();
+-        // Register the new abort_handle.
+-        self.sync_abort.lock().unwrap().replace(abort_handle);
++        let prepared = self.ios_sync_registration.lock().unwrap().take();
++        let abort_reg = prepared.unwrap_or_else(|| {
++            let (handle, registration) = AbortHandle::new_pair();
++            self.sync_abort.lock().unwrap().replace(handle);
++            registration
++        });
+         // Clear the abort handle after the caller is done and drops the guard.
+         let guard = scopeguard::guard(self.clone(), |backend| {
+             backend.sync_abort.lock().unwrap().take();
+@@ -355,27 +402,19 @@ impl Backend {
+         &self,
+         input: anki_proto::sync::SyncCollectionRequest,
+     ) -> Result<anki_proto::sync::SyncCollectionResponse> {
+-        let auth: SyncAuth = input.auth.or_invalid("missing auth")?.try_into()?;
+         let (_guard, abort_reg) = self.sync_abort_handle()?;
++        let auth: SyncAuth = input.auth.or_invalid("missing auth")?.try_into()?;
+ 
+         let rt = self.runtime_handle();
+         let client = self.web_client();
+         let auth2 = auth.clone();
+ 
+         let ret = self.with_col(|col| {
+-            let sync_fut = col.normal_sync(auth.clone(), client.clone());
+-            let abortable_sync = Abortable::new(sync_fut, abort_reg);
+-
+-            match rt.block_on(abortable_sync) {
+-                Ok(sync_result) => sync_result,
++            let mut syncer = NormalSyncer::new(col, HttpSyncClient::new(auth, client));
++            match rt.block_on(Abortable::new(syncer.sync(), abort_reg)) {
++                Ok(result) => result,
+                 Err(_) => {
+-                    // if the user aborted, we'll need to clean up the transaction
+-                    col.storage.rollback_trx()?;
+-                    // and tell AnkiWeb to clean up
+-                    let _handle = std::thread::spawn(move || {
+-                        let _ = rt.block_on(sync_abort(auth, client));
+-                    });
+-
++                    rt.block_on(syncer.cancel())?;
+                     Err(AnkiError::Interrupted)
+                 }
+             }
+@@ -404,6 +443,7 @@ impl Backend {
+         server_usn: Option<Usn>,
+         upload: bool,
+     ) -> Result<()> {
++        let (_guard, abort_reg) = self.sync_abort_handle()?;
+         let auth: SyncAuth = input.try_into()?;
+         let auth2 = auth.clone();
+         self.abort_media_sync_and_wait();
+@@ -417,8 +457,6 @@ impl Backend {
+ 
+         let col_inner = col.take().unwrap();
+ 
+-        let (_guard, abort_reg) = self.sync_abort_handle()?;
+-
+         let mut builder = col_inner.as_builder();
+ 
+         let result = if upload {
+diff --git a/rslib/src/error/network.rs b/rslib/src/error/network.rs
+index bd2282ab95..3f8fe54f5b 100644
+--- a/rslib/src/error/network.rs
++++ b/rslib/src/error/network.rs
+@@ -108,7 +108,7 @@ fn error_for_status_code(info: String, code: StatusCode) -> AnkiError {
+                 kind: SyncErrorKind::Conflict,
+             },
+         },
+-        S::FORBIDDEN => AnkiError::SyncError {
++        S::UNAUTHORIZED | S::FORBIDDEN => AnkiError::SyncError {
+             source: SyncError {
+                 info,
+                 kind: SyncErrorKind::AuthFailed,
+diff --git a/rslib/src/sync/collection/download.rs b/rslib/src/sync/collection/download.rs
+index 72d9f33e66..daf20651bc 100644
+--- a/rslib/src/sync/collection/download.rs
++++ b/rslib/src/sync/collection/download.rs
+@@ -10,6 +10,7 @@ use reqwest::Client;
+ use crate::collection::CollectionBuilder;
+ use crate::prelude::*;
+ use crate::storage::SchemaVersion;
++use crate::sync::collection::progress::FullSyncProgress;
+ use crate::sync::collection::protocol::EmptyInput;
+ use crate::sync::error::HttpResult;
+ use crate::sync::error::OrHttpErr;
+@@ -27,12 +28,18 @@ impl Collection {
+     pub(super) async fn full_download_with_server(self, server: HttpSyncClient) -> Result<()> {
+         let col_path = self.col_path.clone();
+         let _col_folder = col_path.parent().or_invalid("couldn't get col_folder")?;
++        let mut finalizing = self.new_progress_handler::<FullSyncProgress>();
+         let progress = self.new_progress_handler();
+         self.close(None)?;
+         let out_data = server
+             .download_with_progress(EmptyInput::request(), progress)
+             .await?
+             .data;
++        finalizing.set(FullSyncProgress {
++            transferred_bytes: out_data.len(),
++            total_bytes: out_data.len(),
++            finalizing: true,
++        })?;
+         // check file ok
+         let temp_file = new_tempfile_in_parent_of(&col_path)?;
+         write_file(temp_file.path(), out_data)?;
+diff --git a/rslib/src/sync/collection/normal.rs b/rslib/src/sync/collection/normal.rs
+index 74d4756f10..5d068d91fd 100644
+--- a/rslib/src/sync/collection/normal.rs
++++ b/rslib/src/sync/collection/normal.rs
+@@ -23,6 +23,7 @@ pub struct NormalSyncer<'a> {
+     pub(in crate::sync) col: &'a mut Collection,
+     pub(in crate::sync) server: HttpSyncClient,
+     pub(in crate::sync) progress: ThrottlingProgressHandler<NormalSyncProgress>,
++    started: bool,
+ }
+ 
+ #[derive(Default, Debug, Clone, Copy)]
+@@ -63,6 +64,7 @@ impl NormalSyncer<'_> {
+             progress: col.new_progress_handler(),
+             col,
+             server,
++            started: false,
+         }
+     }
+ 
+@@ -95,7 +97,7 @@ impl NormalSyncer<'_> {
+                     Err(e) => {
+                         self.col.storage.rollback_trx()?;
+ 
+-                        let _ = self.server.abort(EmptyInput::request()).await;
++                        self.abort_remote().await;
+ 
+                         if let AnkiError::SyncError {
+                             source:
+@@ -116,12 +118,31 @@ impl NormalSyncer<'_> {
+         }
+     }
+ 
++    pub(crate) async fn cancel(&self) -> error::Result<()> {
++        if self.started {
++            self.col.storage.rollback_trx()?;
++            self.abort_remote().await;
++        }
++        Ok(())
++    }
++
++    async fn abort_remote(&self) {
++        // Await cleanup before allowing a retry. Use the active session and
++        // endpoint, including any redirect followed during metadata lookup.
++        let _ = tokio::time::timeout(
++            std::time::Duration::from_secs(5),
++            self.server.abort(EmptyInput::request()),
++        )
++        .await;
++    }
++
+     /// Sync. Caller must have created a transaction, and should call
+     /// abort on failure.
+     async fn normal_sync_inner(&mut self, mut state: ClientSyncState) -> error::Result<SyncOutput> {
+         self.progress
+             .update(false, |p| p.stage = SyncStage::Syncing)?;
+ 
++        self.started = true;
+         debug!("start");
+         self.start_and_process_deletions(&state).await?;
+         debug!("unchunked changes");
+diff --git a/rslib/src/sync/collection/progress.rs b/rslib/src/sync/collection/progress.rs
+index 619d06512c..d08145b76b 100644
+--- a/rslib/src/sync/collection/progress.rs
++++ b/rslib/src/sync/collection/progress.rs
+@@ -1,14 +1,6 @@
+ // Copyright: Ankitects Pty Ltd and contributors
+ // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
+ 
+-use reqwest::Client;
+-
+-use crate::error;
+-use crate::sync::collection::protocol::EmptyInput;
+-use crate::sync::collection::protocol::SyncProtocol;
+-use crate::sync::http_client::HttpSyncClient;
+-use crate::sync::login::SyncAuth;
+-
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+ pub enum SyncStage {
+     #[default]
+@@ -21,11 +13,5 @@ pub enum SyncStage {
+ pub struct FullSyncProgress {
+     pub transferred_bytes: usize,
+     pub total_bytes: usize,
+-}
+-
+-pub async fn sync_abort(auth: SyncAuth, client: Client) -> error::Result<()> {
+-    HttpSyncClient::new(auth, client)
+-        .abort(EmptyInput::request())
+-        .await?
+-        .json()
++    pub finalizing: bool,
+ }
+diff --git a/rslib/src/sync/collection/upload.rs b/rslib/src/sync/collection/upload.rs
+index 5247a80109..d5476fd693 100644
+--- a/rslib/src/sync/collection/upload.rs
++++ b/rslib/src/sync/collection/upload.rs
+@@ -19,6 +19,7 @@ use crate::collection::CollectionBuilder;
+ use crate::error::SyncErrorKind;
+ use crate::prelude::*;
+ use crate::storage::SchemaVersion;
++use crate::sync::collection::progress::FullSyncProgress;
+ use crate::sync::error::HttpResult;
+ use crate::sync::error::OrHttpErr;
+ use crate::sync::http_client::HttpSyncClient;
+@@ -39,12 +40,19 @@ impl Collection {
+     }
+ 
+     // pub for tests
+-    pub(super) async fn full_upload_with_server(mut self, server: HttpSyncClient) -> Result<()> {
+-        self.before_upload()?;
++    pub(super) async fn full_upload_with_server(self, server: HttpSyncClient) -> Result<()> {
++        // Preparing the upload rewrites sync metadata and clears graves. Work
++        // on a separate file so failed or cancelled uploads preserve local state.
+         let col_path = self.col_path.clone();
+-        let progress = self.new_progress_handler();
+-        self.close(Some(SchemaVersion::V18))?;
+-        let col_data = fs::read(&col_path)?;
++        let mut finalizing = self.new_progress_handler::<FullSyncProgress>();
++        let temp_file = new_tempfile_in_parent_of(&col_path)?;
++        self.storage.checkpoint()?;
++        fs::copy(&col_path, temp_file.path())?;
++        let mut upload = self.as_builder().set_collection_path(temp_file.path()).build()?;
++        upload.before_upload()?;
++        let progress = upload.new_progress_handler();
++        upload.close(Some(SchemaVersion::V18))?;
++        let col_data = fs::read(temp_file.path())?;
+ 
+         let total_bytes = col_data.len();
+         if server.endpoint.as_str().contains("ankiweb") {
+@@ -59,7 +67,16 @@ impl Collection {
+             .await?
+             .upload_response()
+         {
+-            UploadResponse::Ok => Ok(()),
++            UploadResponse::Ok => {
++                finalizing.set(FullSyncProgress {
++                    transferred_bytes: total_bytes,
++                    total_bytes,
++                    finalizing: true,
++                })?;
++                self.close(None)?;
++                atomic_rename(temp_file, &col_path, true)?;
++                Ok(())
++            }
+             UploadResponse::Err(msg) => {
+                 Err(AnkiError::sync_error(msg, SyncErrorKind::ServerMessage))
+             }
+diff --git a/rslib/src/sync/media/progress.rs b/rslib/src/sync/media/progress.rs
+index c1ff77c859..c745b359bd 100644
+--- a/rslib/src/sync/media/progress.rs
++++ b/rslib/src/sync/media/progress.rs
+@@ -4,6 +4,7 @@
+ #[derive(Debug, Default, Clone, Copy)]
+ pub struct MediaSyncProgress {
+     pub checked: usize,
++    pub finalizing: bool,
+     pub downloaded_files: usize,
+     pub downloaded_deletions: usize,
+     pub uploaded_files: usize,
+diff --git a/rslib/src/sync/media/syncer.rs b/rslib/src/sync/media/syncer.rs
+index 3e15912801..b3c088141d 100644
+--- a/rslib/src/sync/media/syncer.rs
++++ b/rslib/src/sync/media/syncer.rs
+@@ -135,7 +135,11 @@ impl MediaSyncer {
+                 debug!("empty batch, done");
+                 break;
+             }
+-            last_usn = batch.last().unwrap().usn;
++            let next_usn = batch.last().unwrap().usn;
++            if next_usn.0 <= last_usn.0 {
++                return Err(invalid_media_response("media change cursor did not advance"));
++            }
++            last_usn = next_usn;
+ 
+             self.progress.update(false, |p| p.checked += batch.len())?;
+ 
+@@ -165,6 +169,9 @@ impl MediaSyncer {
+                     download::extract_into_media_folder(self.mgr.media_folder.as_path(), zip_data)?
+                         .into_iter();
+                 let len = download_batch.len();
++                if len == 0 || len > dl_fnames.len().min(MAX_MEDIA_FILES_IN_ZIP) {
++                    return Err(invalid_media_response("invalid media download batch size"));
++                }
+                 dl_fnames = &dl_fnames[len..];
+                 downloaded.extend(download_batch);
+ 
+@@ -201,7 +208,7 @@ impl MediaSyncer {
+ 
+             let data_for_zip =
+                 gather_zip_data_for_upload(&self.mgr.db, &self.mgr.media_folder, &pending)?;
+-            let zip_bytes = match data_for_zip {
++            let (zip_bytes, uploaded_count) = match data_for_zip {
+                 None => {
+                     // discard zip info and retry batch - not particularly efficient,
+                     // but this is a corner case
+@@ -209,7 +216,10 @@ impl MediaSyncer {
+                         .update(false, |p| p.checked += pending.len())?;
+                     continue;
+                 }
+-                Some(data) => zip_files_for_upload(data)?,
++                Some(data) => {
++                    let count = data.len();
++                    (zip_files_for_upload(data)?, count)
++                }
+             };
+ 
+             let reply = self
+@@ -218,6 +228,10 @@ impl MediaSyncer {
+                 .await?
+                 .json_result()?;
+ 
++            if reply.processed == 0 || reply.processed > uploaded_count {
++                return Err(invalid_media_response("invalid media upload acknowledgement"));
++            }
++
+             let (processed_files, processed_deletions): (Vec<_>, Vec<_>) = pending
+                 .into_iter()
+                 .take(reply.processed)
+@@ -255,6 +269,7 @@ impl MediaSyncer {
+     }
+ 
+     async fn finalize_sync(&mut self) -> Result<()> {
++        self.progress.update(false, |p| p.finalizing = true)?;
+         let local = self.mgr.db.count()?;
+         let msg = self
+             .client
+@@ -269,3 +284,7 @@ impl MediaSyncer {
+         }
+     }
+ }
++
++fn invalid_media_response(message: &str) -> AnkiError {
++    AnkiError::sync_error(message, SyncErrorKind::Other)
++}

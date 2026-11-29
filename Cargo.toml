@@ -12,7 +12,17 @@ resolver = "2"
 [profile.dev.package."*"]
 opt-level = 1
 debug = 0
+# This override outranks build-override for dependency proc macros.
+strip = "none"
 
 [profile.release]
 lto = "thin"
 codegen-units = 4
+
+# Host build artifacts include proc-macro dylibs that rustc loads. Avoid
+# Cargo's opportunistic debuginfo stripping on both bridge and codegen builds.
+[profile.dev.build-override]
+strip = "none"
+
+[profile.release.build-override]
+strip = "none"

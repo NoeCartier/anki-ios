@@ -3572,10 +3572,10 @@ extension AnkiBackend {
 
     @discardableResult
     public func completeTag(input: String, matchLimit: UInt32) throws -> [String] {
-        var input = Anki_Tags_CompleteTagRequest()
-        input.input = input
-        input.matchLimit = matchLimit
-        let outputData = try runMethodRaw(service: 45, method: 10, input: try input.serializedData())
+        var input2 = Anki_Tags_CompleteTagRequest()
+        input2.input = input
+        input2.matchLimit = matchLimit
+        let outputData = try runMethodRaw(service: 45, method: 10, input: try input2.serializedData())
         let output = try Anki_Tags_CompleteTagResponse(serializedBytes: outputData)
         return output.tags
     }

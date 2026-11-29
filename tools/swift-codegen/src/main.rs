@@ -17,7 +17,7 @@
 
 mod naming;
 
-use std::{fmt::Write as _, fs, path::PathBuf};
+use std::{collections::HashSet, fmt::Write as _, fs, path::PathBuf};
 
 use anki_proto_gen::{get_services, BackendService, Method};
 use anyhow::{bail, Context, Result};
@@ -97,8 +97,11 @@ fn render_method(service: &BackendService, method: &Method, out: &mut String) {
     )
     .unwrap();
 
-    let (params, build_input) = input_params(&input);
-    let (ret_type, ret_expr) = output_return(&output);
+    let mut used_names = HashSet::new();
+    let (params, build_input, request) = input_params(&input, &mut used_names);
+    let response_data = local_name(&mut used_names, "outputData");
+    let response = local_name(&mut used_names, "output");
+    let (ret_type, ret_expr) = output_return(&output, &response);
     let output_type = swift_message_name(&output);
 
     write!(out, "{doc}    @discardableResult\n").unwrap();
@@ -110,15 +113,15 @@ fn render_method(service: &BackendService, method: &Method, out: &mut String) {
     writeln!(
         out,
         "    public func {name}({params}) throws -> {ret_type} {{\n{build_input}        \
-         let outputData = try runMethodRaw(service: {s_idx}, method: {m_idx}, input: try input.serializedData())"
+         let {response_data} = try runMethodRaw(service: {s_idx}, method: {m_idx}, input: try {request}.serializedData())"
     )
     .unwrap();
     if ret_type == "Void" {
-        writeln!(out, "        _ = outputData\n    }}\n").unwrap();
+        writeln!(out, "        _ = {response_data}\n    }}\n").unwrap();
     } else {
         writeln!(
             out,
-            "        let output = try {output_type}(serializedBytes: outputData)\n        return {ret_expr}\n    }}\n"
+            "        let {response} = try {output_type}(serializedBytes: {response_data})\n        return {ret_expr}\n    }}\n"
         )
         .unwrap();
     }
@@ -127,7 +130,10 @@ fn render_method(service: &BackendService, method: &Method, out: &mut String) {
 /// Mirrors AnkiDroid's rule: destructure the request into individual
 /// parameters when it is a *Request message or has < 2 fields, and has no
 /// oneofs. Otherwise the caller passes the message itself.
-fn input_params(input: &MessageDescriptor) -> (String, String) {
+fn input_params(
+    input: &MessageDescriptor,
+    used_names: &mut HashSet<String>,
+) -> (String, String, String) {
     let ty = swift_message_name(input);
     // Synthetic oneofs (proto3 `optional`) become optional parameters.
     let destructure = (input.name().ends_with("Request") || input.fields().len() < 2)
@@ -135,37 +141,52 @@ fn input_params(input: &MessageDescriptor) -> (String, String) {
             o.fields().all(|f| f.field_descriptor_proto().proto3_optional())
         });
     if !destructure {
-        return (
-            format!("_ input: {ty}"),
-            String::new(),
-        );
+        used_names.insert("input".into());
+        return (format!("_ input: {ty}"), String::new(), "input".into());
     }
-    let mut params = vec![];
-    let mut body = format!("        var input = {ty}()\n");
-    for field in input.fields() {
-        let arg = escape_keyword(&lower_camel_plain(field.name()));
-        let arg_ref = strip_backticks(&arg);
+
+    let fields: Vec<_> = input
+        .fields()
+        .map(|field| {
+            let arg = lower_camel_plain(field.name());
+            used_names.insert(arg.clone());
+            (field, escape_keyword(&arg))
+        })
+        .collect();
+    let request = local_name(used_names, "input");
+    let binding = if fields.is_empty() { "let" } else { "var" };
+    let mut body = format!("        {binding} {request} = {ty}()\n");
+    let mut params = Vec::new();
+    for (field, arg) in fields {
         let prop = swift_field_name(&field);
         let ty = swift_type(&field);
         if is_proto3_optional(&field) {
             params.push(format!("{arg}: {ty}? = nil"));
-            writeln!(body, "        if let {arg_ref} {{ input.{prop} = {arg_ref} }}").unwrap();
+            writeln!(body, "        if let {arg} {{ {request}.{prop} = {arg} }}").unwrap();
         } else {
             params.push(format!("{arg}: {ty}"));
-            writeln!(body, "        input.{prop} = {arg_ref}").unwrap();
+            writeln!(body, "        {request}.{prop} = {arg}").unwrap();
         }
     }
-    if input.fields().len() == 0 {
-        // e.g. anki.generic.Empty
-        body = format!("        let input = {ty}()\n");
+    (params.join(", "), body, request)
+}
+
+// Reserve Swift identifiers before rendering locals. Backticks only escape
+// keywords in the emitted source and do not change the underlying name.
+fn local_name(used_names: &mut HashSet<String>, preferred: &str) -> String {
+    let mut name = preferred.to_owned();
+    let mut suffix = 2;
+    while !used_names.insert(name.clone()) {
+        name = format!("{preferred}{suffix}");
+        suffix += 1;
     }
-    (params.join(", "), body)
+    name
 }
 
 /// Returns (swift return type, expression). Single-field, non-enum outputs are
 /// unwrapped, so `addNote` returns `OpChangesWithId`, and `getDeckNames`
 /// returns `[DeckNameId]`, etc.
-fn output_return(output: &MessageDescriptor) -> (String, String) {
+fn output_return(output: &MessageDescriptor, response: &str) -> (String, String) {
     if output.full_name() == "anki.generic.Empty" {
         return ("Void".into(), String::new());
     }
@@ -174,11 +195,11 @@ fn output_return(output: &MessageDescriptor) -> (String, String) {
         if !matches!(field.kind(), Kind::Enum(_)) && !is_proto3_optional(&field) {
             return (
                 swift_type(&field),
-                format!("output.{}", swift_field_name(&field)),
+                format!("{response}.{}", swift_field_name(&field)),
             );
         }
     }
-    (swift_message_name(output), "output".into())
+    (swift_message_name(output), response.into())
 }
 
 fn is_proto3_optional(field: &FieldDescriptor) -> bool {
@@ -230,13 +251,113 @@ fn escape_keyword(name: &str) -> String {
     }
 }
 
-fn strip_backticks(name: &str) -> &str {
-    name.trim_matches('`')
-}
-
 #[cfg(test)]
 mod tests {
-    use super::naming::*;
+    use super::{naming::*, render_method, BackendService, DescriptorPool};
+    use prost_reflect::prost_types::{
+        field_descriptor_proto::Type, DescriptorProto, FieldDescriptorProto, FileDescriptorProto,
+        MethodDescriptorProto, OneofDescriptorProto, ServiceDescriptorProto,
+    };
+
+    #[test]
+    fn generated_locals_avoid_all_parameter_names() {
+        let mut pool = DescriptorPool::new();
+        pool.add_file_descriptor_proto(FileDescriptorProto {
+            name: Some("collision.proto".into()),
+            package: Some("anki.generic".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![
+                DescriptorProto {
+                    name: Some("CollisionRequest".into()),
+                    field: [
+                        "input",
+                        "input2",
+                        "output",
+                        "output2",
+                        "output_data",
+                        "output_data2",
+                        "request",
+                        "response",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, name)| FieldDescriptorProto {
+                        name: Some(name.into()),
+                        number: Some(index as i32 + 1),
+                        r#type: Some(Type::String as i32),
+                        oneof_index: (name == "input").then_some(0),
+                        proto3_optional: (name == "input").then_some(true),
+                        ..Default::default()
+                    })
+                    .collect(),
+                    oneof_decl: vec![OneofDescriptorProto {
+                        name: Some("_input".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                DescriptorProto {
+                    name: Some("CollisionResponse".into()),
+                    field: vec![FieldDescriptorProto {
+                        name: Some("response".into()),
+                        number: Some(1),
+                        r#type: Some(Type::String as i32),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                DescriptorProto {
+                    name: Some("Empty".into()),
+                    ..Default::default()
+                },
+            ],
+            service: vec![ServiceDescriptorProto {
+                name: Some("BackendCollisionService".into()),
+                method: [("Echo", "CollisionResponse"), ("Send", "Empty")]
+                    .into_iter()
+                    .map(|(name, output)| MethodDescriptorProto {
+                        name: Some(name.into()),
+                        input_type: Some(".anki.generic.CollisionRequest".into()),
+                        output_type: Some(format!(".anki.generic.{output}")),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let service = BackendService::from_proto(
+            pool.get_service_by_name("anki.generic.BackendCollisionService")
+                .unwrap(),
+        );
+        let mut swift = String::new();
+        for method in service.all_methods() {
+            render_method(&service, method, &mut swift);
+        }
+
+        let params = "input: String? = nil, input2: String, output: String, output2: String, \
+                      outputData: String, outputData2: String, request: String, response: String";
+        assert!(swift.contains(&format!("public func echo({params}) throws -> String")));
+        assert!(swift.contains(&format!("public func send({params}) throws -> Void")));
+        assert!(swift.contains("var input3 = Anki_Generic_CollisionRequest()"));
+        assert!(swift.contains("if let input { input3.input = input }"));
+        for arg in [
+            "input2", "output", "output2", "outputData", "outputData2", "request", "response",
+        ] {
+            assert!(swift.contains(&format!("input3.{arg} = {arg}")));
+        }
+        for method in [0, 1] {
+            assert!(swift.contains(&format!(
+                "let outputData3 = try runMethodRaw(service: 0, method: {method}, input: try input3.serializedData())"
+            )));
+        }
+        assert!(swift.contains(
+            "let output3 = try Anki_Generic_CollisionResponse(serializedBytes: outputData3)"
+        ));
+        assert!(swift.contains("return output3.response"));
+        assert!(swift.contains("_ = outputData3"));
+    }
 
     #[test]
     fn camel_case_matches_swift_protobuf() {

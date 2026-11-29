@@ -26,11 +26,7 @@ struct DeckListView: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
-                if case let .syncing(text) = model.syncState {
-                    SyncBanner(text: text, cancellable: true) { model.cancelSync() }
-                } else if case let .mediaSyncing(text) = model.syncState {
-                    SyncBanner(text: text.isEmpty ? "Syncing media…" : text, cancellable: false) {}
-                }
+                SyncBanner(state: model.syncState, cancellable: model.canCancelSync) { model.cancelSync() }
                 ForEach(model.decks) { row in
                     DeckRowView(row: row) {
                         Task { await model.toggleCollapsed(row) }
@@ -54,6 +50,7 @@ struct DeckListView: View {
                         Button(role: .destructive) { deleting = row } label: { Label("Delete", systemImage: "trash") }
                     }
                 }
+                .disabled(model.isSyncing)
                 if !model.studiedToday.isEmpty {
                     Text(model.studiedToday)
                         .font(.footnote)
@@ -63,12 +60,13 @@ struct DeckListView: View {
             }
             .listStyle(.plain)
             .overlay {
-                if model.decks.isEmpty {
+                if model.decks.isEmpty && !model.isSyncing {
                     ContentUnavailableView {
                         Label("No decks", systemImage: "rectangle.stack")
                     } description: {
                         Text("Add notes, import an .apkg deck, or sync with AnkiWeb.")
                     }
+                    .allowsHitTesting(false)
                 }
             }
             .refreshable {
@@ -137,14 +135,23 @@ struct DeckListView: View {
         .confirmationDialog(
             "Full sync required",
             isPresented: Binding(get: { model.fullSyncPrompt != nil }, set: { if !$0 { model.fullSyncPrompt = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Download from AnkiWeb") { Task { await model.fullSync(upload: false) } }
-            Button("Upload to AnkiWeb", role: .destructive) { Task { await model.fullSync(upload: true) } }
+            titleVisibility: .visible,
+            presenting: model.fullSyncPrompt
+        ) { choice in
+            if choice.canDownload {
+                Button("Download and Replace This Device’s Collection", role: .destructive) {
+                    Task { await model.fullSync(upload: false, choice: choice) }
+                }
+            }
+            if choice.canUpload {
+                Button("Upload and Replace the Server Collection", role: .destructive) {
+                    Task { await model.fullSync(upload: true, choice: choice) }
+                }
+            }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text((model.fullSyncPrompt.map { $0.isEmpty ? "" : $0 + "\n\n" } ?? "")
-                + "Your collection can't be merged. Choose which copy to keep; the other will be overwritten.")
+        } message: { choice in
+            Text((choice.message.isEmpty ? "" : choice.message + "\n\n")
+                + "A full sync replaces the entire collection on one side, including decks, notes, cards, review history, and scheduling.")
         }
         .confirmationDialog(
             "Replace your collection?",
@@ -171,6 +178,7 @@ struct DeckListView: View {
                 }
                 Button { showingSettings = true } label: { Label("Settings", systemImage: "gearshape") }
             } label: { Image(systemName: "line.3.horizontal") }
+            .disabled(model.isSyncing)
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
             Button {
@@ -178,16 +186,19 @@ struct DeckListView: View {
             } label: {
                 Image(systemName: "arrow.triangle.2.circlepath")
             }
-            .disabled(model.syncState != .idle)
+            .disabled(model.isSyncing || model.fullSyncPrompt != nil)
             .accessibilityLabel("Sync")
             Button { showingAddNote = true } label: { Image(systemName: "plus") }
                 .accessibilityLabel("Add note")
+                .disabled(model.isSyncing)
         }
     }
 
     private func study(_ row: DeckRow) {
+        guard !model.isSyncing else { return }
         Task {
             await model.selectDeck(row.id)
+            guard !model.isSyncing else { return }
             path.append(Route.study(deckID: row.id, name: row.name))
         }
     }
@@ -233,17 +244,53 @@ private struct DeckRowView: View {
 }
 
 private struct SyncBanner: View {
-    let text: String
+    let state: AppModel.SyncState
     let cancellable: Bool
     let onCancel: () -> Void
 
     var body: some View {
+        switch state {
+        case .idle:
+            EmptyView()
+        case .connecting:
+            working("Connecting to the sync server…")
+        case let .synchronizingCollection(progress):
+            working("Synchronizing collection…", progress: progress)
+        case let .synchronizingMedia(progress):
+            working("Synchronizing media…", progress: progress)
+        case let .finalizing(progress):
+            working(progress.phase == .mediaFinalizing ? "Checking media with the sync server…" :
+                "Finalizing collection sync…", progress: progress)
+        case let .cancelling(text):
+            working(text)
+        case .completed:
+            Text("Sync complete").font(.footnote)
+        case let .cancelled(collectionSynced):
+            Text(collectionSynced ? "Collection synced. Media sync cancelled." : "Sync cancelled")
+                .font(.footnote)
+        case .failed:
+            Text("Sync failed").font(.footnote)
+        }
+    }
+
+    private func working(_ title: String, progress: SyncProgress? = nil) -> some View {
         HStack {
-            ProgressView()
-            Text(text).font(.footnote).lineLimit(3)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                if let progress, !progress.detail.isEmpty {
+                    Text(progress.detail).foregroundStyle(.secondary)
+                }
+                if let fraction = progress?.fraction {
+                    ProgressView(value: fraction)
+                }
+            }
+            .font(.footnote)
+            if progress?.fraction == nil { ProgressView() }
             Spacer()
             if cancellable {
-                Button("Cancel", action: onCancel).font(.footnote)
+                Button("Cancel", action: onCancel)
+                    .font(.footnote)
+                    .buttonStyle(.borderless)
             }
         }
     }

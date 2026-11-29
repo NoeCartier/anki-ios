@@ -18,7 +18,7 @@ native UI sits on top. The architecture and flows are ported from
         │
  AnkiKit (Swift package)               AnkiCollection · StudySession · SyncService · CardHTML/CardRenderer
         │   AnkiBackend+Generated.swift   ← one typed Swift method per backend RPC (263), generated
-        │   Proto/*.pb.swift              ← protobuf messages (protoc-gen-swift)
+        │   Proto/anki/*.pb.swift              ← protobuf messages (protoc-gen-swift)
         ▼
  AnkiBridgeC (C ABI, rslib-bridge/)    anki_open_backend · anki_run_method(service, method, bytes) · anki_free_buffer
         │
@@ -66,26 +66,78 @@ from the backend are already translated.
 
 ## Building (macOS)
 
-Requirements: Xcode 15+, [rustup](https://rustup.rs), and
+Install full Xcode (15 or later), Python 3, [rustup](https://rustup.rs), and
 `brew install protobuf swift-protobuf xcodegen`.
 
 ```sh
 git clone --recursive <this repo> && cd anki-ios
+rustup toolchain install 1.98.1 --profile minimal
 scripts/build-ios.sh            # Rust core for device/simulator/macOS → xcframework,
                                 # Swift protos + typed API, App/AnkiIOS.xcodeproj
 scripts/fetch-web-assets.sh     # optional: bundle MathJax
 open App/AnkiIOS.xcodeproj      # set your signing team, run
 ```
 
+The app workspace pins Rust **1.98.1** with LLVM **22.1.8**. Rust's
+bundled LLVM fork includes the Mach-O objcopy fix that aligns `__LINKEDIT`
+entries to pointer size. Rust 1.98.0 includes the same fix. The previous
+Rust 1.97.1 pin shipped LLVM 22.1.6. With the older LLVM, stripping debug info
+can leave a proc-macro dylib's string table only four-byte aligned, which
+macOS 27 dyld rejects when rustc loads it. The workspace disables stripping
+for build-time crates in both dev and release, including Cargo's automatic
+debug-info stripping. The dev wildcard dependency profile also sets
+`strip = "none"` because Cargo applies it after the build override. Anki's
+standalone workspace retains its own pin.
+[Rust issue #157750](https://github.com/rust-lang/rust/issues/157750) ·
+[LLVM alignment fix](https://llvm.googlesource.com/llvm-project/llvm/+/4e8e6ca163f769217ba46ae3ed267013e5b4e408%5E%21/) ·
+[Rust 1.98.1 bundled LLVM source](https://github.com/rust-lang/llvm-project/blob/52ed14fcd56afc30f9cccd8ca8ce237c2eef7e04/llvm/lib/ObjCopy/MachO/MachOLayoutBuilder.cpp#L239)
+
+Run `scripts/build-ios.sh --debug` for a debug bridge. Normal runs use
+Cargo's incremental build checks and reuse the packaged XCFramework when
+the archives, header and packaging inputs match. A framework produced by
+the previous script has no input fingerprint, so use the resume command
+to keep it when recovering from a failed generation step.
+
+From the repository root on macOS, if the bridge and
+`out/anki_descriptors.bin` already exist from the same Anki checkout:
+
+```sh
+rustup toolchain install 1.98.1 --profile minimal
+scripts/build-ios.sh --resume
+(cd AnkiKit && swift test)
+```
+
+Resume reuses the descriptor set and XCFramework and generates the Swift
+sources and Xcode project. Use it with the matching Anki checkout and proto
+sources. For Swift generation alone, run `scripts/gen-swift.sh`. It needs
+protoc and the SwiftProtobuf plugin, and can create a descriptor from the
+sorted proto files when a bridge build has yet to produce one. The typed
+generator always uses the native Rust host target, the dev profile, and
+`target/swift-codegen`.
+
 Tests:
 
 ```sh
 (cd AnkiKit && swift test)      # Swift unit + end-to-end tests against the real backend (macOS)
-scripts/test-linux.sh           # Rust bridge + codegen tests (any OS; needs a C compiler)
+scripts/test-linux.sh           # Rust bridge + codegen tests (needs protoc and a C compiler)
 ```
 
 After bumping the `anki` submodule, rerun `scripts/build-ios.sh`. The
 descriptor set, generated API and protos are all rebuilt from it.
+
+The build and Linux test scripts apply the iOS sync patch to the pinned Anki
+submodule. For direct Cargo commands, apply it first with
+`bash scripts/apply-anki-patches.sh`. The Swift sync coordinator requires the
+updated bridge. Rebuild the XCFramework with `scripts/build-ios.sh` on macOS
+before using `--resume` again.
+
+For an incremental TestFlight build, close Xcode and run
+`bash scripts/build-ios.sh` from the repository root. The generator checks
+credential source target membership and carries forward signing and build
+version values from the existing `App/AnkiIOS.xcodeproj`. Reopen the project,
+select the AnkiIOS scheme and a generic iOS device, then archive with your
+next TestFlight build number. The normal build reuses the Cargo and Xcode
+caches.
 
 ## Verification
 

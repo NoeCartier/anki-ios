@@ -21,8 +21,10 @@ struct SettingsView: View {
                 if let creds = app.credentials {
                     LabeledContent("Account", value: creds.username)
                     Button("Log Out", role: .destructive) { app.logout() }
+                        .disabled(app.isSyncing)
                 } else {
                     Button("Log In to AnkiWeb…") { showingLogin = true }
+                        .disabled(app.isSyncing)
                 }
                 Toggle("Sync media", isOn: $syncMedia)
                 Toggle("Sync when app opens", isOn: $autoSyncOnOpen)

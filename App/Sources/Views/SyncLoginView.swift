@@ -35,15 +35,25 @@ struct SyncLoginView: View {
                 } label: {
                     HStack {
                         Text("Log In")
-                        if busy { Spacer(); ProgressView() }
+                        if busy {
+                            Spacer()
+                            Text(app.canCancelSync ? "Connecting…" : "Cancelling…")
+                            ProgressView()
+                        }
                     }
                 }
                 .disabled(username.isEmpty || password.isEmpty || busy)
             }
         }
+        .interactiveDismissDisabled(busy)
         .navigationTitle("Sync Account")
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") {
+                    if busy { app.cancelSync() } else { dismiss() }
+                }
+                .disabled(busy && !app.canCancelSync)
+            }
         }
     }
 
@@ -55,6 +65,8 @@ struct SyncLoginView: View {
             try await app.login(username: username, password: password, endpoint: endpoint.isEmpty ? nil : endpoint)
             dismiss()
             await app.sync()
+        } catch is CancellationError {
+            dismiss()
         } catch {
             self.error = error.localizedDescription
         }

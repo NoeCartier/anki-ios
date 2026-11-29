@@ -49,10 +49,16 @@ impl Bridge {
     }
 
     pub fn call_raw(&self, method: &str, input: Vec<u8>) -> Result<Vec<u8>, BackendError> {
-        let (s, m) = self.index(method);
+        let (service, method) = self.index(method);
+        self.call_ids(service, method, input)
+    }
+
+    pub fn call_ids(&self, service: u32, method: u32, input: Vec<u8>) -> Result<Vec<u8>, BackendError> {
         let (mut out, mut out_len) = (ptr::null_mut(), 0);
         let code = unsafe {
-            anki_run_method(self.backend, s, m, input.as_ptr(), input.len(), &mut out, &mut out_len)
+            anki_run_method(
+                self.backend, service, method, input.as_ptr(), input.len(), &mut out, &mut out_len,
+            )
         };
         let bytes = if out.is_null() {
             vec![]
