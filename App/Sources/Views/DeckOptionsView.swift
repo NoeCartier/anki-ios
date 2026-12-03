@@ -66,6 +66,15 @@ struct DeckOptionsView: View {
             }
         }
         .navigationTitle(deckName)
+        #if os(macOS)
+        .formStyle(.grouped)
+        .modifier(DesktopSheetChrome(title: deckName) {
+            Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("Save") { Task { await save() } }
+                .keyboardShortcut(.defaultAction)
+                .disabled(options == nil)
+        })
+        #else
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -73,6 +82,7 @@ struct DeckOptionsView: View {
                 Button("Save") { Task { await save() } }.disabled(options == nil)
             }
         }
+        #endif
         .task { await load() }
     }
 

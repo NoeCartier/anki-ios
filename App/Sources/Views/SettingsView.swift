@@ -1,10 +1,10 @@
 // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject private var app: AppModel
-    @Environment(\.dismiss) private var dismiss
     @AppStorage("syncMedia") private var syncMedia = true
     @AppStorage("autoSyncOnOpen") private var autoSyncOnOpen = false
     @AppStorage("showPlayButtons") private var showPlayButtons = true
@@ -14,6 +14,7 @@ struct SettingsView: View {
     @State private var exportURL: URL?
     @State private var exporting = false
     @State private var showingLogin = false
+    @State private var showingImporter = false
 
     var body: some View {
         Form {
@@ -29,8 +30,12 @@ struct SettingsView: View {
                 Toggle("Sync media", isOn: $syncMedia)
                 Toggle("Sync when app opens", isOn: $autoSyncOnOpen)
                 TextField("Custom sync server (optional)", text: $customServer)
+                    #if os(iOS)
                     .keyboardType(.URL)
+                    #endif
+                    #if os(iOS)
                     .textInputAutocapitalization(.never)
+                    #endif
                     .autocorrectionDisabled()
             }
             Section("Review") {
@@ -42,6 +47,10 @@ struct SettingsView: View {
                 }
             }
             Section("Collection") {
+                Button { showingImporter = true } label: {
+                    Label("Import…", systemImage: "square.and.arrow.down")
+                }
+                .disabled(app.isSyncing)
                 Button("Check Database") { Task { await app.checkDatabase() } }
                 Button {
                     Task {
@@ -69,10 +78,26 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
             }
         }
+        #if os(macOS)
+        .formStyle(.grouped)
+        .frame(maxWidth: 620)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        #endif
         .navigationTitle("Settings")
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+        .fileImporter(
+            isPresented: $showingImporter,
+            allowedContentTypes: [.ankiPackage, .ankiCollectionPackage]
+        ) { result in
+            if case let .success(url) = result {
+                Task { await app.importFile(url) }
+            }
         }
-        .sheet(isPresented: $showingLogin) { NavigationStack { SyncLoginView() } }
+        .sheet(isPresented: $showingLogin) {
+            #if os(macOS)
+            SyncLoginView().frame(idealWidth: 380, idealHeight: 255)
+            #else
+            NavigationStack { SyncLoginView() }
+            #endif
+        }
     }
 }

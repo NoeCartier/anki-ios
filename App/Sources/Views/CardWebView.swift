@@ -8,6 +8,13 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
+#if os(macOS)
+import AppKit
+typealias CardWebViewRepresentable = NSViewRepresentable
+#else
+import UIKit
+typealias CardWebViewRepresentable = UIViewRepresentable
+#endif
 
 enum CardWebMessage {
     case playSound(String)       // "q:0"
@@ -16,7 +23,7 @@ enum CardWebMessage {
     case tap
 }
 
-struct CardWebView: UIViewRepresentable {
+struct CardWebView: CardWebViewRepresentable {
     let html: String
     let mediaFolder: URL
     var zoom: Double = 100
@@ -24,33 +31,55 @@ struct CardWebView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(onMessage: onMessage) }
 
-    func makeUIView(context: Context) -> WKWebView {
+    #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { makeWebView(coordinator: context.coordinator) }
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        updateWebView(webView, coordinator: context.coordinator)
+    }
+    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        removeMessageHandler(from: webView)
+    }
+    #else
+    func makeUIView(context: Context) -> WKWebView { makeWebView(coordinator: context.coordinator) }
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        updateWebView(webView, coordinator: context.coordinator)
+    }
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        removeMessageHandler(from: webView)
+    }
+    #endif
+
+    private func makeWebView(coordinator: Coordinator) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(
             AnkiSchemeHandler(mediaFolder: mediaFolder),
             forURLScheme: AnkiSchemeHandler.scheme
         )
+        #if os(iOS)
         config.allowsInlineMediaPlayback = true
+        #endif
         config.mediaTypesRequiringUserActionForPlayback = []
-        config.userContentController.add(context.coordinator, name: "anki")
+        config.userContentController.add(coordinator, name: "anki")
         let webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = context.coordinator
+        webView.navigationDelegate = coordinator
+        #if os(iOS)
         webView.isOpaque = false
         webView.backgroundColor = .systemBackground
         webView.scrollView.backgroundColor = .systemBackground
         webView.allowsLinkPreview = false
+        #endif
         return webView
     }
 
-    func updateUIView(_ webView: WKWebView, context: Context) {
-        context.coordinator.onMessage = onMessage
-        guard context.coordinator.loadedHTML != html else { return }
-        context.coordinator.loadedHTML = html
+    private func updateWebView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.onMessage = onMessage
+        guard coordinator.loadedHTML != html else { return }
+        coordinator.loadedHTML = html
         webView.pageZoom = zoom / 100
         webView.loadHTMLString(html, baseURL: AnkiSchemeHandler.mediaBase)
     }
 
-    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+    private static func removeMessageHandler(from webView: WKWebView) {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "anki")
     }
 
@@ -87,7 +116,11 @@ struct CardWebView: UIViewRepresentable {
             }
             // External links in card content open in the browser.
             if action.navigationType == .linkActivated, ["http", "https"].contains(url.scheme) {
+                #if os(macOS)
+                NSWorkspace.shared.open(url)
+                #else
                 UIApplication.shared.open(url)
+                #endif
             }
             decisionHandler(.cancel)
         }

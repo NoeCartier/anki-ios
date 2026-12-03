@@ -17,8 +17,10 @@ final class AudioPlayer: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDel
         self.mediaFolder = mediaFolder
         super.init()
         speech.delegate = self
+        #if os(iOS)
         // Play even with the silent switch on, like other flashcard apps.
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        #endif
     }
 
     /// Replace whatever is playing with `tags`, played in order.
@@ -44,7 +46,9 @@ final class AudioPlayer: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDel
             guard let p = try? AVAudioPlayer(contentsOf: url) else { return playNext() }
             p.delegate = self
             player = p
+            #if os(iOS)
             try? AVAudioSession.sharedInstance().setActive(true)
+            #endif
             p.play()
         case let .tts(text, lang, voices, speed):
             let utterance = AVSpeechUtterance(string: Self.plainText(text))

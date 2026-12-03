@@ -12,8 +12,8 @@ import tempfile
 APP = Path(__file__).resolve().parent.parent / "App"
 PROJECT = APP / "AnkiIOS.xcodeproj" / "project.pbxproj"
 CREDENTIAL_SOURCES = {
-    "SyncCredentialStore.swift": "AnkiIOS",
-    "SyncCredentialStoreTests.swift": "AnkiIOSTests",
+    "SyncCredentialStore.swift": ["AnkiIOS", "AnkiMac"],
+    "SyncCredentialStoreTests.swift": ["AnkiIOSTests"],
 }
 LOCAL_SETTINGS = {
     "AD_HOC_CODE_SIGNING_ALLOWED",
@@ -81,9 +81,9 @@ def verify_sources(project):
                 name = Path(path).name
                 if name in owners:
                     owners[name].append(target["name"])
-    for name, target in CREDENTIAL_SOURCES.items():
-        if owners[name] != [target]:
-            raise RuntimeError(f"{name} must compile exactly once in {target}.")
+    for name, targets in CREDENTIAL_SOURCES.items():
+        if sorted(owners[name]) != sorted(targets):
+            raise RuntimeError(f"{name} must compile exactly once in {', '.join(targets)}.")
 
 
 def contains(actual, expected):

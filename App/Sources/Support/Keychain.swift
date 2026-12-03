@@ -6,7 +6,11 @@ import Security
 
 /// Stores the AnkiWeb sync key (hkey) in the Keychain, never in UserDefaults.
 enum Keychain {
+    #if os(macOS)
+    private static let service = "ankimac.sync"
+    #else
     private static let service = "ankiios.sync"
+    #endif
     private static let account = "credentials"
 
     static func credentialStore(for paths: CollectionPaths) -> SyncCredentialStore<SyncCredentials> {
@@ -23,12 +27,18 @@ enum Keychain {
     }
 
     private static func itemQuery(synchronizable: Any = false) -> [String: Any] {
-        [
+        let local: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: synchronizable,
         ]
+        #if os(macOS)
+        // The native app uses the Mac login keychain and its own service.
+        // Leave iOS-only Data Protection attributes on the mobile path.
+        return local
+        #else
+        return local.merging([kSecAttrSynchronizable as String: synchronizable]) { _, new in new }
+        #endif
     }
 
     private static func save(_ creds: SyncCredentials) throws {
@@ -39,7 +49,9 @@ enum Keychain {
         guard updated == errSecItemNotFound else { throw StorageError() }
 
         var item = itemQuery()
+        #if os(iOS)
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        #endif
         item[kSecValueData as String] = data
         guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw StorageError() }
     }
@@ -56,8 +68,12 @@ enum Keychain {
     }
 
     private static func clear() throws {
+        #if os(macOS)
+        let query = itemQuery()
+        #else
         // Also remove any synchronizable variant of this exact service/account.
         let query = itemQuery(synchronizable: kSecAttrSynchronizableAny)
+        #endif
         let deleted = SecItemDelete(query as CFDictionary)
         guard deleted == errSecSuccess || deleted == errSecItemNotFound else { throw StorageError() }
     }

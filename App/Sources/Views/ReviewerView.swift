@@ -7,6 +7,7 @@ import SwiftUI
 
 @MainActor
 final class ReviewerModel: ObservableObject {
+    @Published private(set) var reviewRevision = 0
     @Published private(set) var current: StudyCard?
     @Published private(set) var html = ""
     @Published private(set) var showingAnswer = false
@@ -21,6 +22,7 @@ final class ReviewerModel: ObservableObject {
     private let session: StudySession
     let audio: AudioPlayer
     private var typedAnswer = ""
+    private var visible = true
     var nightMode = false
     var showPlayButtons = true
     var autoplay = true
@@ -37,13 +39,22 @@ final class ReviewerModel: ObservableObject {
         return CardPageBuilder(options: opts, showPlayButtons: showPlayButtons)
     }
 
+    func reviewAppeared() { visible = true }
+
+    func reviewDisappeared() {
+        visible = false
+        audio.stop()
+    }
+
     func loadNext() async {
+        guard visible, !Task.isCancelled else { return }
         audio.stop()
         typedAnswer = ""
         do {
             let session = session
             let next = try await collection.run { _ in try session.nextCard() }
             undoLabel = try? await collection.run { _ in try session.undoLabel() }
+            guard visible, !Task.isCancelled else { return }
             current = next
             showingAnswer = false
             guard let next else {
@@ -56,7 +67,7 @@ final class ReviewerModel: ObservableObject {
             html = pageBuilder.questionPage(next.rendered)
             let note = try? await collection.run { try $0.getNote(nid: next.card.noteID) }
             marked = note?.tags.contains { $0.lowercased() == "marked" } ?? false
-            if autoplay { audio.play(next.rendered.questionAvTags) }
+            if visible, !Task.isCancelled, autoplay { audio.play(next.rendered.questionAvTags) }
         } catch {
             toast = error.localizedDescription
         }
@@ -72,6 +83,7 @@ final class ReviewerModel: ObservableObject {
                 try $0.compareAnswer(expected: expected, provided: typed, combining: combining)
             }
         }
+        guard visible, !Task.isCancelled else { return }
         html = pageBuilder.answerPage(card.rendered, comparison: comparison)
         showingAnswer = true
         if autoplay { audio.play(card.rendered.answerAvTags) } else { audio.stop() }
@@ -82,6 +94,7 @@ final class ReviewerModel: ObservableObject {
         do {
             let session = session
             try await collection.run { _ in try session.answer(card, rating: rating) }
+            reviewRevision &+= 1
         } catch {
             toast = error.localizedDescription
         }
@@ -114,6 +127,7 @@ final class ReviewerModel: ObservableObject {
         let session = session
         do {
             try await collection.run { _ in try body(session) }
+            reviewRevision &+= 1
             toast = label
         } catch {
             toast = error.localizedDescription
@@ -124,7 +138,10 @@ final class ReviewerModel: ObservableObject {
     func undo() async {
         let session = session
         let label = try? await collection.run { _ in try session.undo() }
-        if let label { toast = "Undid \(label)" }
+        if let label {
+            reviewRevision &+= 1
+            toast = "Undid \(label)"
+        }
         await loadNext()
     }
 
@@ -209,34 +226,53 @@ struct ReviewerView: View {
             }
         }
         .navigationTitle(deckName)
+        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar { toolbar }
         .overlay(alignment: .top) { ToastView(text: $model.toast) }
         .sheet(item: Binding(
             get: { model.editingNoteID.map(IdentifiedID.init) },
             set: { model.editingNoteID = $0?.id }
         )) { item in
+            #if os(macOS)
+            NoteEditorView(mode: .edit(noteID: item.id)) {
+                Task { await model.reloadCurrent() }
+            }
+            .frame(idealWidth: 475, idealHeight: 420)
+            #else
             NavigationStack {
                 NoteEditorView(mode: .edit(noteID: item.id)) {
                     Task { await model.reloadCurrent() }
                 }
             }
+            #endif
         }
         .task {
             model.nightMode = colorScheme == .dark
             model.showPlayButtons = showPlayButtons
             model.autoplay = autoplay
-            await model.loadNext()
+            if model.current == nil, !model.finished { await model.loadNext() }
         }
+        .onChange(of: model.reviewRevision) { _, _ in app.invalidateStatistics() }
+        .onAppear { model.reviewAppeared() }
         .onDisappear {
-            model.audio.stop()
+            model.reviewDisappeared()
             Task { await app.refresh() }
         }
     }
 
+    private var reviewToolbarPlacement: ToolbarItemPlacement {
+        #if os(macOS)
+        .primaryAction
+        #else
+        .topBarTrailing
+        #endif
+    }
+
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarTrailing) {
+        ToolbarItemGroup(placement: reviewToolbarPlacement) {
             if model.current != nil {
                 Button { model.replayAudio() } label: { Image(systemName: "speaker.wave.2") }
                     .accessibilityLabel("Replay audio")
@@ -329,23 +365,42 @@ private struct AnswerBar: View {
                         Button {
                             Task { await model.answer(rating) }
                         } label: {
+                            #if os(macOS)
+                            VStack(spacing: 2) {
+                                Text(rating.title).foregroundStyle(rating.color)
+                                if idx < labels.count {
+                                    Text(labels[idx]).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            #else
                             VStack(spacing: 2) {
                                 Text(idx < labels.count ? labels[idx] : "").font(.caption2)
                                 Text(rating.title).font(.headline)
                             }
                             .frame(maxWidth: .infinity, minHeight: 48)
+                            #endif
                         }
+                        #if os(macOS)
+                        .buttonStyle(.bordered)
+                        .help(idx < labels.count ? labels[idx] : rating.title)
+                        .accessibilityValue(idx < labels.count ? labels[idx] : "")
+                        #else
                         .buttonStyle(.borderedProminent)
                         .tint(rating.color)
+                        #endif
                     }
                 }
             } else {
                 Button {
                     Task { await model.showAnswer() }
                 } label: {
-                    Text("Show Answer").font(.headline).frame(maxWidth: .infinity, minHeight: 48)
+                    #if os(macOS)
+                    Text("Show Answer")
+                    #else
+                    Text("Show Answer").frame(maxWidth: .infinity, minHeight: 44)
+                    #endif
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .disabled(model.current == nil)
             }
         }
@@ -395,7 +450,7 @@ private struct CongratsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            Button("Done", action: onDone).buttonStyle(.borderedProminent)
+            Button("Done", action: onDone).buttonStyle(.bordered)
             Spacer()
         }
         .padding()

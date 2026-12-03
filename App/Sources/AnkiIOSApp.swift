@@ -8,17 +8,31 @@ struct AnkiIOSApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
-        WindowGroup {
-            RootView()
-                .environmentObject(model)
-                // "Open in…" / tapping an .apkg in Files or Safari.
-                .onOpenURL { url in
-                    Task { await model.importFile(url) }
-                }
-        }
-        .onChange(of: scenePhase) { _, phase in
+        platformScene.onChange(of: scenePhase) { _, phase in
             if phase == .background { model.appDidEnterBackground() }
         }
+    }
+
+    private var platformScene: some Scene {
+        #if os(macOS)
+        Window("Anki", id: "main") {
+            applicationContent.frame(minWidth: 640, minHeight: 420)
+        }
+        .defaultSize(width: 850, height: 600)
+        .windowResizability(.contentMinSize)
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
+        .commands { SidebarCommands() }
+        #else
+        WindowGroup { applicationContent }
+        #endif
+    }
+
+    private var applicationContent: some View {
+        RootView()
+            .environmentObject(model)
+            .onOpenURL { url in
+                Task { await model.importFile(url) }
+            }
     }
 }
 
@@ -33,7 +47,7 @@ struct RootView: View {
                 description: Text(error)
             )
         } else {
-            DeckListView()
+            AppNavigationView()
                 .alert(item: $model.alert) { alert in
                     Alert(title: Text(alert.title), message: Text(alert.message))
                 }

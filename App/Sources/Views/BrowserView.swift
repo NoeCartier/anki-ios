@@ -7,17 +7,84 @@ import SwiftUI
 
 struct BrowserView: View {
     @EnvironmentObject private var app: AppModel
-    @State private var query: String
+    @Binding var query: String
+    @State private var loadedRevision: Int?
     @State private var rows: [BrowserRowModel] = []
     @State private var error: String?
     @State private var editing: IdentifiedID?
     @State private var searching = false
-
-    init(initialQuery: String) {
-        _query = State(initialValue: initialQuery)
-    }
+    #if os(macOS)
+    @State private var selectedCard: Int64?
+    #endif
 
     var body: some View {
+        resultsView
+        .overlay {
+            if let error {
+                ContentUnavailableView("Search error", systemImage: "exclamationmark.magnifyingglass", description: Text(error))
+            } else if rows.isEmpty, !searching {
+                ContentUnavailableView.search(text: query)
+            }
+        }
+        #if os(macOS)
+        .searchable(text: $query, placement: .toolbar, prompt: "Search cards")
+        #else
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "deck:French is:due")
+        .textInputAutocapitalization(.never)
+        #endif
+        .autocorrectionDisabled()
+        .onSubmit(of: .search) { Task { await search() } }
+        .navigationTitle("Browse")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task(id: app.statisticsRevision) {
+            guard loadedRevision != app.statisticsRevision else { return }
+            await search()
+        }
+        .sheet(item: $editing, onDismiss: { Task { await search() } }) { item in
+            #if os(macOS)
+            NoteEditorView(mode: .edit(noteID: item.id)).frame(idealWidth: 475, idealHeight: 420)
+            #else
+            NavigationStack { NoteEditorView(mode: .edit(noteID: item.id)) }
+            #endif
+        }
+    }
+
+    @ViewBuilder private var resultsView: some View {
+        #if os(macOS)
+        Table(rows, selection: $selectedCard) {
+            TableColumn("Card") { row in
+                HStack(spacing: 5) {
+                    if let color = row.color.background {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(color)
+                            .frame(width: 6, height: 12)
+                            .accessibilityHidden(true)
+                    }
+                    Text(column(0, in: row)).lineLimit(1)
+                }
+            }
+            .width(min: 155, ideal: 320)
+            TableColumn("Deck") { row in
+                Text(column(1, in: row)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .width(min: 85, ideal: 150)
+            TableColumn("Due") { row in
+                Text(column(2, in: row)).foregroundStyle(.secondary).monospacedDigit()
+            }
+            .width(min: 60, ideal: 95)
+        }
+        .contextMenu(forSelectionType: Int64.self) { selection in
+            if selection.count == 1, let id = selection.first {
+                Button("Edit Note") { Task { await edit(cardID: id) } }
+            }
+        } primaryAction: { selection in
+            if selection.count == 1, let id = selection.first {
+                Task { await edit(cardID: id) }
+            }
+        }
+        #else
         List(rows) { row in
             Button {
                 Task { await edit(cardID: row.id) }
@@ -36,34 +103,29 @@ struct BrowserView: View {
             .listRowBackground(row.color.background)
         }
         .listStyle(.plain)
-        .overlay {
-            if let error {
-                ContentUnavailableView("Search error", systemImage: "exclamationmark.magnifyingglass", description: Text(error))
-            } else if rows.isEmpty, !searching {
-                ContentUnavailableView.search(text: query)
-            }
-        }
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "deck:French is:due")
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .onSubmit(of: .search) { Task { await search() } }
-        .navigationTitle("Browse")
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await search() }
-        .sheet(item: $editing, onDismiss: { Task { await search() } }) { item in
-            NavigationStack { NoteEditorView(mode: .edit(noteID: item.id)) }
-        }
+        #endif
     }
+
+    #if os(macOS)
+    private func column(_ index: Int, in row: BrowserRowModel) -> String {
+        row.columns.indices.contains(index) ? row.columns[index] : ""
+    }
+    #endif
 
     private func search() async {
         guard let collection = app.collection else { return }
         searching = true
         defer { searching = false }
         let q = query
+        let revision = app.statisticsRevision
         do {
-            rows = try await collection.run { try $0.searchCardRows(q) }
+            let result = try await collection.run { try $0.searchCardRows(q) }
+            guard !Task.isCancelled, q == query, revision == app.statisticsRevision else { return }
+            rows = result
             error = nil
+            loadedRevision = revision
         } catch {
+            guard !Task.isCancelled, q == query, revision == app.statisticsRevision else { return }
             rows = []
             self.error = error.localizedDescription
         }

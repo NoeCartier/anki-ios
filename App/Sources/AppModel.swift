@@ -72,6 +72,7 @@ final class AppModel: ObservableObject {
     var canCancelSync: Bool { syncTarget != nil && syncSession?.isCancelled == false }
 
     @Published private(set) var decks: [DeckRow] = []
+    @Published private(set) var statisticsRevision = 0
     @Published private(set) var studiedToday = ""
     @Published private(set) var syncState: SyncState = .idle
     @Published private(set) var credentials: SyncCredentials?
@@ -111,8 +112,11 @@ final class AppModel: ObservableObject {
 
     // MARK: - Deck list
 
+    func invalidateStatistics() { statisticsRevision &+= 1 }
+
     func refresh(showErrors: Bool = true) async {
         guard let collection else { return }
+        invalidateStatistics()
         do {
             let (rows, today) = try await collection.run { b in
                 (try b.deckRows(), (try? b.studiedToday()) ?? "")

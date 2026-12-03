@@ -46,7 +46,9 @@ struct NoteEditorView: View {
                         TextEditor(text: fieldBinding(idx))
                             .frame(minHeight: 70)
                             .focused($focusedField, equals: idx)
+                            #if os(iOS)
                             .textInputAutocapitalization(.sentences)
+                            #endif
                     } header: {
                         HStack {
                             Text(draft.fieldNames[idx])
@@ -63,7 +65,9 @@ struct NoteEditorView: View {
                 }
                 Section("Tags") {
                     TextField("space-separated", text: $tagsText)
+                        #if os(iOS)
                         .textInputAutocapitalization(.never)
+                        #endif
                         .autocorrectionDisabled()
                 }
             } else if error == nil {
@@ -74,6 +78,15 @@ struct NoteEditorView: View {
             }
         }
         .navigationTitle(mode == .add ? "Add" : "Edit Note")
+        #if os(macOS)
+        .formStyle(.grouped)
+        .modifier(DesktopSheetChrome(title: mode == .add ? "Add Note" : "Edit Note") {
+            Button("Close") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+            Button(mode == .add ? "Add" : "Save") { Task { await save() } }
+                .disabled(draft == nil)
+        })
+        #else
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
@@ -82,6 +95,7 @@ struct NoteEditorView: View {
                     .disabled(draft == nil)
             }
         }
+        #endif
         .overlay(alignment: .top) { ToastView(text: $toast) }
         .task { await load() }
         .onChange(of: photoItem) { _, item in

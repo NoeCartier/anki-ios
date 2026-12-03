@@ -7,104 +7,50 @@ import SwiftUI
 
 struct DeckListView: View {
     @EnvironmentObject private var model: AppModel
-    @State private var path = NavigationPath()
+    let browse: (String) -> Void
+    let startReview: (DeckRow) -> Void
     @State private var showingAddNote = false
-    @State private var showingImporter = false
     @State private var showingLogin = false
-    @State private var showingSettings = false
     @State private var newDeckName: String?
     @State private var renaming: DeckRow?
     @State private var renameText = ""
     @State private var deleting: DeckRow?
     @State private var optionsFor: DeckRow?
-
-    enum Route: Hashable {
-        case study(deckID: Int64, name: String)
-        case browse(query: String)
-    }
+    #if os(macOS)
+    @State private var selectedDeck: Int64?
+    #endif
 
     var body: some View {
-        NavigationStack(path: $path) {
-            List {
-                SyncBanner(state: model.syncState, cancellable: model.canCancelSync) { model.cancelSync() }
-                ForEach(model.decks) { row in
-                    DeckRowView(row: row) {
-                        Task { await model.toggleCollapsed(row) }
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture { study(row) }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) { deleting = row } label: { Label("Delete", systemImage: "trash") }
-                        Button { optionsFor = row } label: { Label("Options", systemImage: "gearshape") }
-                            .tint(.gray)
-                    }
-                    .contextMenu {
-                        Button { study(row) } label: { Label("Study", systemImage: "play") }
-                        Button { path.append(Route.browse(query: "deck:\"\(row.fullName)\"")) } label: {
-                            Label("Browse", systemImage: "magnifyingglass")
-                        }
-                        Button { renameText = row.fullName; renaming = row } label: {
-                            Label("Rename", systemImage: "pencil")
-                        }
-                        Button { optionsFor = row } label: { Label("Options", systemImage: "gearshape") }
-                        Button(role: .destructive) { deleting = row } label: { Label("Delete", systemImage: "trash") }
-                    }
+        deckContent
+        .overlay {
+            if model.decks.isEmpty && !model.isSyncing {
+                ContentUnavailableView {
+                    Label("No decks", systemImage: "rectangle.stack")
+                } description: {
+                    Text("Add notes, import an .apkg deck, or sync with AnkiWeb.")
                 }
-                .disabled(model.isSyncing)
-                if !model.studiedToday.isEmpty {
-                    Text(model.studiedToday)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .listRowSeparator(.hidden)
-                }
-            }
-            .listStyle(.plain)
-            .overlay {
-                if model.decks.isEmpty && !model.isSyncing {
-                    ContentUnavailableView {
-                        Label("No decks", systemImage: "rectangle.stack")
-                    } description: {
-                        Text("Add notes, import an .apkg deck, or sync with AnkiWeb.")
-                    }
-                    .allowsHitTesting(false)
-                }
-            }
-            .refreshable {
-                if model.credentials != nil { await model.sync() } else { await model.refresh() }
-            }
-            .navigationTitle("Decks")
-            .toolbar { toolbar }
-            .navigationDestination(for: Route.self) { route in
-                switch route {
-                case let .study(_, name):
-                    if let col = model.collection {
-                        ReviewerView(collection: col, deckName: name)
-                    }
-                case let .browse(query):
-                    BrowserView(initialQuery: query)
-                }
+                .allowsHitTesting(false)
             }
         }
-        .task {
-            await model.refresh()
-            if model.settings.autoSyncOnOpen { await model.sync() }
+        .refreshable {
+            if model.credentials != nil { await model.sync() } else { await model.refresh() }
         }
+        .navigationTitle("Decks")
+        .toolbar { toolbar }
+        #if os(iOS)
         .sheet(isPresented: $showingAddNote, onDismiss: { Task { await model.refresh() } }) {
             NavigationStack { NoteEditorView(mode: .add) }
         }
         .sheet(isPresented: $showingLogin) { NavigationStack { SyncLoginView() } }
-        .sheet(isPresented: $showingSettings) { NavigationStack { SettingsView() } }
         .sheet(item: $optionsFor, onDismiss: { Task { await model.refresh() } }) { row in
             NavigationStack { DeckOptionsView(deckID: row.id, deckName: row.fullName) }
         }
-        .fileImporter(
-            isPresented: $showingImporter,
-            allowedContentTypes: [.ankiPackage, .ankiCollectionPackage]
-        ) { result in
-            if case let .success(url) = result {
-                Task { await model.importFile(url) }
-            }
+        #else
+        .sheet(item: $optionsFor, onDismiss: { Task { await model.refresh() } }) { row in
+            DeckOptionsView(deckID: row.id, deckName: row.fullName)
+                .frame(idealWidth: 460, idealHeight: 460)
         }
+        #endif
         .alert("New Deck", isPresented: Binding(get: { newDeckName != nil }, set: { if !$0 { newDeckName = nil } })) {
             TextField("Name (use :: for subdecks)", text: Binding(get: { newDeckName ?? "" }, set: { newDeckName = $0 }))
             Button("Cancel", role: .cancel) {}
@@ -132,55 +78,139 @@ struct DeckListView: View {
                 if let row = deleting { Task { await model.deleteDeck(row.id) } }
             }
         }
-        .confirmationDialog(
-            "Full sync required",
-            isPresented: Binding(get: { model.fullSyncPrompt != nil }, set: { if !$0 { model.fullSyncPrompt = nil } }),
-            titleVisibility: .visible,
-            presenting: model.fullSyncPrompt
-        ) { choice in
-            if choice.canDownload {
-                Button("Download and Replace This Device’s Collection", role: .destructive) {
-                    Task { await model.fullSync(upload: false, choice: choice) }
+    }
+
+    @ViewBuilder private var deckContent: some View {
+        #if os(macOS)
+        VStack(spacing: 0) {
+            Table(model.decks, selection: $selectedDeck) {
+                TableColumn("Deck") { row in
+                    HStack(spacing: 4) {
+                        Color.clear.frame(width: CGFloat(min(row.depth, 8)) * 10, height: 1)
+                        if row.hasChildren {
+                            Button {
+                                Task { await model.toggleCollapsed(row) }
+                            } label: {
+                                Image(systemName: row.collapsed ? "chevron.right" : "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .frame(width: 14)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(row.collapsed ? "Expand \(row.name)" : "Collapse \(row.name)")
+                        } else {
+                            Color.clear.frame(width: 14, height: 1)
+                        }
+                        Text(row.name).lineLimit(1)
+                        if row.filtered {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel("Filtered deck")
+                        }
+                    }
+                }
+                .width(min: 130, ideal: 300)
+                TableColumn("New") { row in desktopCount(row.newCount) }.width(55)
+                TableColumn("Learn") { row in desktopCount(row.learnCount) }.width(55)
+                TableColumn("Due") { row in desktopCount(row.reviewCount) }.width(55)
+            }
+            .contextMenu(forSelectionType: Int64.self) { selection in
+                if selection.count == 1, let row = model.decks.first(where: { selection.contains($0.id) }) {
+                    deckActions(row)
+                }
+            } primaryAction: { selection in
+                if selection.count == 1, let row = model.decks.first(where: { selection.contains($0.id) }) {
+                    startReview(row)
                 }
             }
-            if choice.canUpload {
-                Button("Upload and Replace the Server Collection", role: .destructive) {
-                    Task { await model.fullSync(upload: true, choice: choice) }
+            .disabled(model.isSyncing)
+
+            if desktopHasStatus || !model.studiedToday.isEmpty {
+                Divider()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { desktopStatus }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) { desktopStatus }
                 }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
             }
-            Button("Cancel", role: .cancel) {}
-        } message: { choice in
-            Text((choice.message.isEmpty ? "" : choice.message + "\n\n")
-                + "A full sync replaces the entire collection on one side, including decks, notes, cards, review history, and scheduling.")
         }
-        .confirmationDialog(
-            "Replace your collection?",
-            isPresented: Binding(
-                get: { model.pendingCollectionImport != nil },
-                set: { if !$0 { model.pendingCollectionImport = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("Replace Collection", role: .destructive) { Task { await model.confirmCollectionImport() } }
-        } message: {
-            Text("Importing a .colpkg replaces all decks, notes and review history on this device.")
+        #else
+        List {
+            SyncBanner(state: model.syncState, cancellable: model.canCancelSync) { model.cancelSync() }
+            ForEach(model.decks) { row in
+                DeckRowView(row: row) {
+                    Task { await model.toggleCollapsed(row) }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { startReview(row) }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) { deleting = row } label: { Label("Delete", systemImage: "trash") }
+                    Button { optionsFor = row } label: { Label("Options", systemImage: "gearshape") }
+                        .tint(.gray)
+                }
+                .contextMenu { deckActions(row) }
+            }
+            .disabled(model.isSyncing)
+            if !model.studiedToday.isEmpty {
+                Text(model.studiedToday)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .listRowSeparator(.hidden)
+            }
         }
+        .listStyle(.plain)
+        #endif
+    }
+
+    #if os(macOS)
+    @ViewBuilder private var desktopStatus: some View {
+        if desktopHasStatus {
+            SyncBanner(state: model.syncState, cancellable: false) {}
+        }
+        if !model.studiedToday.isEmpty {
+            Text(model.studiedToday)
+        }
+    }
+
+    private var desktopHasStatus: Bool {
+        if case .idle = model.syncState { return false }
+        return true
+    }
+
+    private func desktopCount(_ count: Int) -> some View {
+        Text(count.formatted())
+            .monospacedDigit()
+            .foregroundStyle(count == 0 ? .secondary : .primary)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+    #endif
+
+    @ViewBuilder private func deckActions(_ row: DeckRow) -> some View {
+        Button { startReview(row) } label: { Label("Study", systemImage: "play") }
+        Button { browse("deck:\"\(row.fullName)\"") } label: { Label("Browse", systemImage: "magnifyingglass") }
+        Button { renameText = row.fullName; renaming = row } label: { Label("Rename", systemImage: "pencil") }
+        Button { optionsFor = row } label: { Label("Options", systemImage: "gearshape") }
+        Button(role: .destructive) { deleting = row } label: { Label("Delete", systemImage: "trash") }
     }
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            Menu {
-                Button { newDeckName = "" } label: { Label("Create Deck", systemImage: "folder.badge.plus") }
-                Button { showingImporter = true } label: { Label("Import…", systemImage: "square.and.arrow.down") }
-                Button { path.append(Route.browse(query: "deck:current")) } label: {
-                    Label("Browse", systemImage: "magnifyingglass")
-                }
-                Button { showingSettings = true } label: { Label("Settings", systemImage: "gearshape") }
-            } label: { Image(systemName: "line.3.horizontal") }
-            .disabled(model.isSyncing)
+        #if os(macOS)
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                if let row = model.decks.first(where: { $0.id == selectedDeck }) { startReview(row) }
+            } label: { Label("Study", systemImage: "play") }
+            .disabled(selectedDeck == nil || model.isSyncing)
+            Button { newDeckName = "" } label: { Label("Create Deck", systemImage: "folder.badge.plus") }
+                .disabled(model.isSyncing)
         }
+        #else
         ToolbarItemGroup(placement: .topBarTrailing) {
+            Button { newDeckName = "" } label: { Label("Create Deck", systemImage: "folder.badge.plus") }
+                .disabled(model.isSyncing)
             Button {
                 if model.credentials == nil { showingLogin = true } else { Task { await model.sync() } }
             } label: {
@@ -192,16 +222,15 @@ struct DeckListView: View {
                 .accessibilityLabel("Add note")
                 .disabled(model.isSyncing)
         }
+        #endif
     }
 
-    private func study(_ row: DeckRow) {
-        guard !model.isSyncing else { return }
-        Task {
-            await model.selectDeck(row.id)
-            guard !model.isSyncing else { return }
-            path.append(Route.study(deckID: row.id, name: row.name))
-        }
-    }
+}
+
+struct DeckBrowserView: View {
+    @State var query: String
+
+    var body: some View { BrowserView(query: $query) }
 }
 
 private struct DeckRowView: View {
@@ -222,9 +251,12 @@ private struct DeckRowView: View {
             } else {
                 Color.clear.frame(width: 20, height: 1)
             }
-            Text(row.name)
-                .foregroundStyle(row.filtered ? Color.blue : Color.primary)
-                .lineLimit(2)
+            Text(row.name).lineLimit(2)
+            if row.filtered {
+                Image(systemName: "line.3.horizontal.decrease.circle")
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Filtered deck")
+            }
             Spacer()
             HStack(spacing: 10) {
                 count(row.newCount, .blue)

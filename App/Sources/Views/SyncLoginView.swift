@@ -16,8 +16,10 @@ struct SyncLoginView: View {
             Section {
                 TextField("Email", text: $username)
                     .textContentType(.username)
+                    #if os(iOS)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
+                    #endif
                     .autocorrectionDisabled()
                 SecureField("Password", text: $password)
                     .textContentType(.password)
@@ -29,6 +31,13 @@ struct SyncLoginView: View {
             if let error {
                 Section { Text(error).foregroundStyle(.red) }
             }
+            #if os(macOS)
+            if busy {
+                Section {
+                    Label(app.canCancelSync ? "Connecting…" : "Cancelling…", systemImage: "arrow.triangle.2.circlepath")
+                }
+            }
+            #else
             Section {
                 Button {
                     Task { await login() }
@@ -44,17 +53,30 @@ struct SyncLoginView: View {
                 }
                 .disabled(username.isEmpty || password.isEmpty || busy)
             }
+            #endif
         }
         .interactiveDismissDisabled(busy)
         .navigationTitle("Sync Account")
+        #if os(macOS)
+        .formStyle(.grouped)
+        .modifier(DesktopSheetChrome(title: "Sync Account") {
+            cancelButton.keyboardShortcut(.cancelAction)
+            Button("Log In") { Task { await login() } }
+                .keyboardShortcut(.defaultAction)
+                .disabled(username.isEmpty || password.isEmpty || busy)
+        })
+        #else
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") {
-                    if busy { app.cancelSync() } else { dismiss() }
-                }
-                .disabled(busy && !app.canCancelSync)
-            }
+            ToolbarItem(placement: .cancellationAction) { cancelButton }
         }
+        #endif
+    }
+
+    private var cancelButton: some View {
+        Button("Cancel") {
+            if busy { app.cancelSync() } else { dismiss() }
+        }
+        .disabled(busy && !app.canCancelSync)
     }
 
     private func login() async {
